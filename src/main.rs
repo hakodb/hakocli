@@ -118,6 +118,10 @@ enum Commands {
         /// Batch Write
         #[arg(long)]
         fromfile: Option<String>,
+        /// Treat path as full nested path: last segment is doc id, rest is
+        /// (possibly nested) collection path.
+        #[arg(long = "full-path")]
+        full_path: bool,
     },
     /// Create/replace a document from JSON object
     Set {
@@ -131,6 +135,9 @@ enum Commands {
         /// Batch Write
         #[arg(long)]
         batch: Option<bool>,
+        /// Treat path as full nested path: last segment is doc id, rest is collection path.
+        #[arg(long = "full-path")]
+        full_path: bool,
     },
     /// Patch/update fields of an existing document (or create if missing)
     Update {
@@ -144,6 +151,9 @@ enum Commands {
         /// Batch Write
         #[arg(long)]
         batch: Option<bool>,
+        /// Treat path as full nested path: last segment is doc id, rest is collection path.
+        #[arg(long = "full-path")]
+        full_path: bool,
     },
     /// Delete one document by path: `<collection>/<doc_id>`
     Delete {
@@ -159,10 +169,18 @@ enum Commands {
         /// Hard delete: skip the soft-delete retention/restore window
         #[arg(long)]
         force: bool,
+        /// Treat path as full nested path: last segment is doc id, rest is collection path.
+        #[arg(long = "full-path")]
+        full_path: bool,
     },
     /// Restore a soft-deleted document: `<collection>/<doc_id>` (fresh
     /// version; the retention record is consumed)
-    Restore { path: String },
+    Restore {
+        path: String,
+        /// Treat path as full nested path: last segment is doc id, rest is collection path.
+        #[arg(long = "full-path")]
+        full_path: bool,
+    },
     /// List restoreable soft-deleted docs (all collections or one)
     RestoreAvailable {
         /// Restrict to one collection
@@ -292,6 +310,9 @@ enum Commands {
         data: Option<String>,
         #[arg(long)]
         fromfile: Option<String>,
+        /// Treat path as full nested path: last segment is doc id, rest is collection path.
+        #[arg(long = "full-path")]
+        full_path: bool,
     },
     /// Print internal stats
     Stats,
@@ -880,21 +901,35 @@ fn list_collections(db: &Hako) -> Result<()> {
     Ok(())
 }
 
-fn split_doc_path(path: &str) -> Result<(&str, &str)> {
-    let (collection, doc_id, fields) = split_doc_path_with_fields(path)?;
+fn split_doc_path(path: &str, full_path: bool) -> Result<(&str, &str)> {
+    let (collection, doc_id, fields) = split_doc_path_with_fields(path, full_path)?;
     if !fields.is_empty() {
         bail!("expected path format: <collection>/<doc_id>");
     }
     Ok((collection, doc_id))
 }
 
-fn split_doc_path_with_fields(path: &str) -> Result<(&str, &str, Vec<String>)> {
-    let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-
+/// Split a doc path (#49). Legacy mode: `collection/doc/[fields...]`
+/// (first slash splits collection from id; the tail is field projection).
+/// Full-path mode (`--full-path`): even/odd grammar — the last segment is
+/// the doc id and everything before it is the (possibly nested)
+/// collection path, e.g. `posts/p9/revisions/r1` ->
+/// collection `posts/p9/revisions`, id `r1`. Field projection by path is
+/// unavailable in full-path mode.
+fn split_doc_path_with_fields(path: &str, full_path: bool) -> Result<(&str, &str, Vec<String>)> {
+    let clean = path.trim_matches('/');
+    let parts: Vec<&str> = clean.split('/').filter(|s| !s.is_empty()).collect();
     if parts.len() == 1 {
         return Ok((path, "", Vec::new()));
     }
-
+    if full_path {
+        // Last segment = doc id; everything before it is the collection
+        // path (slices of the trimmed input, empty segments impossible
+        // here beyond redundant slashes which trim/split already handled
+        // by re-joining would change bytes — slice at the final '/').
+        let cut = clean.rfind('/').unwrap();
+        return Ok((&clean[..cut], &clean[cut + 1..], Vec::new()));
+    }
     Ok((
         parts[0],
         parts[1],
@@ -908,10 +943,11 @@ fn get_doc(
     output: Option<&str>,
     is_set: bool,
     data: Option<&str>,
-    show_time: bool
+    show_time: bool,
+    full_path: bool
 ) -> Result<()> {
     let start_time = Instant::now();
-    let (collection, doc_id, fields) = split_doc_path_with_fields(path)?;
+    let (collection, doc_id, fields) = split_doc_path_with_fields(path, full_path)?;
     let out = if fields.is_empty() {
         db.get(collection, doc_id)?
             .map(|doc| doc_to_json(doc_id, &doc))
@@ -928,7 +964,7 @@ fn get_doc(
             .unwrap_or(JsonValue::Null)
     };
     if is_set {
-        set_doc(db, path, data.expect("Should not empty"), true, false, false)?;
+        set_doc(db, path, data.expect("Should not empty"), true, false, false, full_path)?;
     }
     let elapsed = start_time.elapsed();
     emit_json(&out, output)?;
@@ -938,7 +974,7 @@ fn get_doc(
     Ok(())
 }
 
-fn set_doc(db: &Hako, path: &str, data: &str, merge: bool, is_batch: bool, show_time: bool) -> Result<()> {
+fn set_doc(db: &Hako, path: &str, data: &str, merge: bool, is_batch: bool, show_time: bool, full_path: bool) -> Result<()> {
     let start_time = Instant::now();
     if is_batch {
         let collection = path; // In batch mode, path is just the collection name
@@ -992,7 +1028,7 @@ fn set_doc(db: &Hako, path: &str, data: &str, merge: bool, is_batch: bool, show_
         db.write_batch(mutations)?;
         println!("Ok: {collection}/[{}]", results.join(", "));
     } else {
-        let (collection, doc_id, fields) = split_doc_path_with_fields(path)?;
+        let (collection, doc_id, fields) = split_doc_path_with_fields(path, full_path)?;
         let payload: JsonValue = serde_json::from_str(data).context("data must be valid JSON")?;
         let mut doc = if merge {
             db.get(collection, doc_id)?.unwrap_or_default()
@@ -1029,7 +1065,7 @@ fn set_doc(db: &Hako, path: &str, data: &str, merge: bool, is_batch: bool, show_
     Ok(())
 }
 
-fn delete_doc(db: &Hako, path: &str, is_batch: bool, data: Option<&str>, show_time: bool, local_only: bool, force: bool) -> Result<()> {
+fn delete_doc(db: &Hako, path: &str, is_batch: bool, data: Option<&str>, show_time: bool, local_only: bool, force: bool, full_path: bool) -> Result<()> {
     let start_time = Instant::now();
     if is_batch {
         let collection = path;
@@ -1067,7 +1103,7 @@ fn delete_doc(db: &Hako, path: &str, is_batch: bool, data: Option<&str>, show_ti
         let mode = if force { " (hard)" } else { " (soft; restoreable, see restore-available)" };
         println!("OK: deleted {} documents from {}{}", count, collection, mode);
     } else {
-        let (collection, doc_id) = split_doc_path(path)?;
+        let (collection, doc_id) = split_doc_path(path, full_path)?;
         if local_only {
             let id = db.delete_local(collection, doc_id)?;
             println!("OK: locally deleted {collection}/{id} (not synced)");
@@ -1085,8 +1121,8 @@ fn delete_doc(db: &Hako, path: &str, is_batch: bool, data: Option<&str>, show_ti
     Ok(())
 }
 
-fn restore_doc(db: &Hako, path: &str) -> Result<()> {
-    let (collection, doc_id) = split_doc_path(path)?;
+fn restore_doc(db: &Hako, path: &str, full_path: bool) -> Result<()> {
+    let (collection, doc_id) = split_doc_path(path, full_path)?;
     db.restore(collection, doc_id)?;
     match db.get(collection, doc_id)? {
         Some(doc) => println!("{}", serde_json::to_string_pretty(&doc_to_json(doc_id, &doc))?),
@@ -1095,8 +1131,8 @@ fn restore_doc(db: &Hako, path: &str) -> Result<()> {
     Ok(())
 }
 
-fn run_tx_set(db: &Hako, path: &str, data: &str) -> Result<()> {
-    let (collection, doc_id) = split_doc_path(path)?;
+fn run_tx_set(db: &Hako, path: &str, data: &str, full_path: bool) -> Result<()> {
+    let (collection, doc_id) = split_doc_path(path, full_path)?;
     let payload: JsonValue = serde_json::from_str(data).context("data must be valid JSON")?;
     let obj = payload
         .as_object()
@@ -1628,7 +1664,7 @@ fn run_rest(
                     false,
                     false
                 ),
-                2 => get_doc(db, path, None, false, None, false),
+                2 => get_doc(db, path, None, false, None, false, false),
                 _ => bail!("unsupported path depth for GET"),
             }
         }
@@ -1636,6 +1672,7 @@ fn run_rest(
             db,
             path,
             data.ok_or_else(|| anyhow!("--data required for {method}"))?,
+            false,
             false,
             false,
             false
@@ -1646,9 +1683,10 @@ fn run_rest(
             data.ok_or_else(|| anyhow!("--data required for PATCH"))?,
             true,
             false,
+            false,
             false
         ),
-        "DELETE" => delete_doc(db, path, false, Some(" "), false, false, false),
+        "DELETE" => delete_doc(db, path, false, Some(" "), false, false, false, false),
         other => bail!("unsupported REST method: {other}"),
     }
 }
@@ -2155,36 +2193,39 @@ fn execute_command(
             set,
             fromfile,
             data,
+            full_path,
         } => {
             let payload = if set {
                 Some(read_payload_input(data.as_deref(), fromfile.as_deref())?)
             } else {
                 None
             };
-            get_doc(db, &path, output.as_deref(), set, payload.as_deref(), show_time)?
+            get_doc(db, &path, output.as_deref(), set, payload.as_deref(), show_time, full_path)?
         }
         Commands::Set {
             path,
             data,
             fromfile,
             batch,
+            full_path,
         } => {
             let payload = read_payload_input(data.as_deref(), fromfile.as_deref())?;
-            set_doc(db, &path, &payload, false, batch.unwrap_or(false), show_time)?
+            set_doc(db, &path, &payload, false, batch.unwrap_or(false), show_time, full_path)?
         }
         Commands::Update {
             path,
             data,
             fromfile,
             batch,
+            full_path,
         } => {
             let payload = read_payload_input(data.as_deref(), fromfile.as_deref())?;
-            set_doc(db, &path, &payload, true, batch.unwrap_or(false), show_time)?
+            set_doc(db, &path, &payload, true, batch.unwrap_or(false), show_time, full_path)?
         }
-        Commands::Delete { path, batch, data, local, force } => {
-            delete_doc(db, &path, batch.unwrap_or(false), data.as_deref(), show_time, local, force)?
+        Commands::Delete { path, batch, data, local, force, full_path } => {
+            delete_doc(db, &path, batch.unwrap_or(false), data.as_deref(), show_time, local, force, full_path)?
         }
-        Commands::Restore { path } => restore_doc(db, &path)?,
+        Commands::Restore { path, full_path } => restore_doc(db, &path, full_path)?,
         Commands::RestoreAvailable { collection } => {
             let rows = db.restore_available(collection.as_deref())?;
             if rows.is_empty() {
@@ -2451,9 +2492,10 @@ fn execute_command(
             path,
             data,
             fromfile,
+            full_path,
         } => {
             let payload = read_payload_input(data.as_deref(), fromfile.as_deref())?;
-            run_tx_set(db, &path, &payload)?
+            run_tx_set(db, &path, &payload, full_path)?
         }
         Commands::Stats => println!("{}", serde_json::to_string_pretty(&db.get_stats())?),
         Commands::Compact => db.compact()?,
@@ -2706,6 +2748,40 @@ mod op_parse_tests {
     #[test]
     fn f32_marker_rejects_non_numbers() {
         assert!(json_to_fire(serde_json::json!({ "__f32__": [1, "x"] })).is_err());
+    }
+
+    #[test]
+    fn split_legacy_collection_doc_and_fields() {
+        assert_eq!(
+            split_doc_path_with_fields("notes/n1", false).unwrap(),
+            ("notes", "n1", Vec::<String>::new())
+        );
+        assert_eq!(
+            split_doc_path_with_fields("notes/n1/a/b", false).unwrap(),
+            ("notes", "n1", vec!["a".to_string(), "b".to_string()])
+        );
+        assert_eq!(
+            split_doc_path_with_fields("solo", false).unwrap(),
+            ("solo", "", Vec::<String>::new())
+        );
+    }
+
+    #[test]
+    fn split_full_path_last_segment_is_id() {
+        assert_eq!(
+            split_doc_path_with_fields("posts/p9/revisions/r1", true).unwrap(),
+            ("posts/p9/revisions", "r1", Vec::<String>::new())
+        );
+        assert_eq!(
+            split_doc_path_with_fields("/posts/p9/revisions/r1/", true).unwrap(),
+            ("posts/p9/revisions", "r1", Vec::<String>::new())
+        );
+        assert_eq!(
+            split_doc_path("posts/p9", true).unwrap(),
+            ("posts", "p9")
+        );
+        // Legacy mode keeps the old field-projection grammar untouched.
+        assert!(split_doc_path("notes/n1/a", false).is_err());
     }
 
     #[test]
