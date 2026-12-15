@@ -27,5 +27,14 @@ jobs:
       - name: check (locked, incl. tests)
         run: cargo check --tests
 
+      # Temporary (#47): while hakodb is git-pinned for the unreleased
+      # HQL surface, the packaged crate cannot resolve its version pin
+      # from crates.io yet — skip the dry-run until the pin reverts to
+      # a plain version requirement at the post-0.25.8 release.
+      - name: detect git-pinned hakodb
+        id: pin
+        run: echo "gitpin=$(grep -qE '^hakodb = \{[^}]*git =' Cargo.toml && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
       - name: package dry-run (locked)
+        if: steps.pin.outputs.gitpin != 'true'
         run: cargo publish --locked --dry-run

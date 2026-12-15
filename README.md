@@ -120,6 +120,13 @@ hakocli --db ./demo.db query bench --where active:eq:true --defer-blobs --limit 
 # resolve later with a point get (always eager):
 hakocli --db ./demo.db get bench/b_121
 
+# HQL: SQL-shaped SELECT over the same engine (parameters bind as values)
+hakocli --db ./demo.db hql "SELECT name, age FROM users WHERE age >= $min ORDER BY age DESC LIMIT 10" --param min=18
+hakocli --db ./demo.db hql 'SELECT name FROM users WHERE scores ALL WHERE > 30'
+
+# grouped aggregation
+hakocli --db ./demo.db aggregate users count --group-by team
+
 # full-text search (match) and projections
 hakocli --db ./demo.db query users --fts description:seeded
 # prefix / autocomplete search (matches "seeded" from "seed")
@@ -143,6 +150,10 @@ hakocli --db ./demo.db sweep                       # purge expired records now
 # mass update / mass delete from a query
 hakocli --db ./demo.db query users --where status:eq:trial --set --data '{"tier":"pro"}'
 hakocli --db ./demo.db query users --where active:eq:false --delete
+
+# per-collection schema (engine write gate: defaults + kind/required checks)
+hakocli --db ./demo.db schema set users --data '{"fields":[{"name":"name","kind":"string","required":true},{"name":"age","kind":"int","default":0}]}'
+hakocli --db ./demo.db schema get users
 
 # index management
 hakocli --db ./demo.db index create users age
@@ -187,7 +198,7 @@ hakocli --db ./demo.db rest GET users/alice
 hakocli --db ./demo.db rest PATCH users/alice --data '{"age":32}'
 ```
 
-Query filter syntax is `field:op:value` where `op` is one of `eq, ne, gt, gte, lt, lte, in, notIn, match, matchPrefix, contains, startsWith, arrayContains, arrayContainsAny`. Array values use JSON, e.g. `tags:in:["a","b"]`. `--and` is an alias for repeated `--where`; `--or` adds disjunctions. Ordering uses `field:asc` / `field:desc`. `match` runs a full-text (inverted-index) word search; `matchPrefix` is autocomplete-style prefix search over the same index. Cursor paging is available through `--start-at`, `--start-after`, `--end-at`, and `--end-before`, and any one-shot command can write results with `--output <file>`.
+Query filter syntax is `field:op:value` where `op` is one of `eq, ne, gt, gte, lt, lte, in, notIn, match, matchPrefix, contains, startsWith, endsWith, like, between, exists, isNull, isNotNull, arrayContains, arrayContainsAny, arrayContainsAll, arrayAllEq, arrayAll` (`arrayall:<op>:<value>` carries an element predicate, e.g. `scores:arrayall:gt:5`; presence ops take no value). Array values use JSON, e.g. `tags:in:["a","b"]`. `--and` is an alias for repeated `--where`; `--or` adds disjunctions. Ordering uses `field:asc` / `field:desc`. `match` runs a full-text (inverted-index) word search; `matchPrefix` is autocomplete-style prefix search over the same index. Cursor paging is available through `--start-at`, `--start-after`, `--end-at`, and `--end-before`, and any one-shot command can write results with `--output <file>`.
 
 > **Windows PowerShell note:** when passing inline JSON to `--data`, use `--fromfile payload.json` (or `cmd.exe`) instead of `'{"key":"value"}'` — PowerShell 5.1 strips the inner double quotes when invoking native executables.
 

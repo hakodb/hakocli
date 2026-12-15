@@ -12,6 +12,7 @@ use hakodb::engine::{BatchMutation, Hako};
 use hakodb::index::composite::definition::SortDirection;
 use hakodb::index::vector::{decode_f32s, distance, encode_f32s, Metric};
 use hakodb::query::filter::Operator;
+use hakodb::hql::HqlParams;
 use hakodb::query::query::{AggregateOp, Query};
 use rustyline::error::ReadlineError;
 use rustyline::DefaultEditor;
@@ -246,6 +247,24 @@ enum Commands {
         field: Option<String>,
         #[arg(long = "where")]
         filters: Vec<String>,
+        /// Group rows by this field (grouped aggregation)
+        #[arg(long = "group-by")]
+        group_by: Option<String>,
+    },
+    /// Run an HQL script (SELECT; parameters bind as values via --param)
+    Hql {
+        script: String,
+        /// Bind a parameter: name=<json-value> (bare words are strings)
+        #[arg(long = "param")]
+        params: Vec<String>,
+        /// Write JSON output to file path
+        #[arg(long)]
+        output: Option<String>,
+    },
+    /// Per-collection schema management (engine gate: defaults + validation)
+    Schema {
+        #[command(subcommand)]
+        command: SchemaCommands,
     },
     /// Watch changes in a collection
     Watch { collection: String },
@@ -384,6 +403,26 @@ enum VectorCommands {
         collection: String,
         field: String,
     },
+}
+
+#[derive(Subcommand, Debug)]
+enum SchemaCommands {
+    /// List collections that have a declared schema
+    List,
+    /// Print one collection's schema as JSON
+    Get { collection: String },
+    /// Declare/replace a schema from JSON: {fields:[{name,kind,required,default}]}
+    Set {
+        collection: String,
+        /// Inline JSON schema object
+        #[arg(long)]
+        data: Option<String>,
+        /// Read JSON payload from file
+        #[arg(long)]
+        fromfile: Option<String>,
+    },
+    /// Clear a collection's schema (unconstrained writes again)
+    Clear { collection: String },
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -1267,12 +1306,101 @@ fn run_query(
     Ok(())
 }
 
+/// Parse `--param name=value` specs into bound HQL parameters.
+/// Values are JSON-parsed when possible (numbers/bools/objects/arrays
+/// keep their types); anything else binds as a bare string.
+fn parse_hql_params(specs: &[String]) -> Result<HqlParams> {
+    let mut p = HqlParams::new();
+    for spec in specs {
+        let (name, raw) = spec
+            .split_once('=')
+            .ok_or_else(|| anyhow!("invalid --param '{spec}', expected name=value"))?;
+        let name = name.trim();
+        if name.is_empty() {
+            bail!("invalid --param '{spec}': empty parameter name");
+        }
+        let raw = raw.trim();
+        let value = match serde_json::from_str::<JsonValue>(raw) {
+            Ok(j) => Value::from_json(j).map_err(|e| anyhow!(e))?,
+            Err(_) => Value::String(raw.to_string()),
+        };
+        p = p.with(name, value);
+    }
+    Ok(p)
+}
+
+/// Run an HQL script and print rows as `[{id, ...fields}]` JSON.
+fn run_hql(
+    db: &Hako,
+    script: &str,
+    params: &[String],
+    output: Option<&str>,
+    show_count: bool,
+    show_time: bool,
+) -> Result<()> {
+    let start_time = Instant::now();
+    let p = parse_hql_params(params)?;
+    let rows = db.hql(script, &p).map_err(|e| anyhow!("{e}"))?;
+    let arr: Vec<JsonValue> = rows
+        .iter()
+        .map(|r| {
+            let mut m = Map::new();
+            m.insert("id".to_string(), json!(r.id));
+            for (k, v) in &r.fields {
+                m.insert(k.clone(), v.to_json());
+            }
+            JsonValue::Object(m)
+        })
+        .collect();
+    let cnt = arr.len();
+    emit_json(&JsonValue::Array(arr), output)?;
+    if show_count {
+        eprintln!("Results count: {cnt}");
+    }
+    if show_time {
+        eprintln!("Execution time: {:?}", start_time.elapsed());
+    }
+    Ok(())
+}
+
+/// Per-collection schema management (#47 parity): engine gate defaults +
+/// validation, persisted by the engine.
+fn run_schema(db: &Hako, command: SchemaCommands) -> Result<()> {
+    match command {
+        SchemaCommands::List => {
+            let m = db.list_schemas();
+            println!("{}", serde_json::to_string_pretty(&serde_json::to_value(&m)?)?);
+        }
+        SchemaCommands::Get { collection } => match db.schema(&collection) {
+            Some(s) => println!("{}", serde_json::to_string_pretty(&serde_json::to_value(&s)?)?),
+            None => bail!("no schema for collection {collection}"),
+        },
+        SchemaCommands::Set {
+            collection,
+            data,
+            fromfile,
+        } => {
+            let payload = read_payload_input(data.as_deref(), fromfile.as_deref())?;
+            let schema: hakodb::schema::CollectionSchema = serde_json::from_str(&payload)
+                .context("schema JSON expected: an object with fields[] of {name, kind, required, default}")?;
+            db.set_schema(&collection, schema)?;
+            println!("OK: schema set for {collection}");
+        }
+        SchemaCommands::Clear { collection } => {
+            db.clear_schema(&collection)?;
+            println!("OK: schema cleared for {collection}");
+        }
+    }
+    Ok(())
+}
+
 fn run_aggregate(
     db: &Hako,
     collection: &str,
     kind: AggregateKindArg,
     field: Option<&str>,
     filters: &[String],
+    group_by: Option<&str>,
     show_time: bool
 ) -> Result<()> {
     let start_time = Instant::now();
@@ -1302,6 +1430,37 @@ fn run_aggregate(
             q.aggregate(AggregateOp::Max(f.to_string()))
         },
     };
+
+    if let Some(group_field) = group_by {
+        let op = match kind {
+            AggregateKindArg::Count => AggregateOp::Count,
+            AggregateKindArg::Sum => AggregateOp::Sum(field.ok_or_else(|| anyhow!("--field required for sum"))?.to_string()),
+            AggregateKindArg::Avg => AggregateOp::Avg(field.ok_or_else(|| anyhow!("--field required for avg"))?.to_string()),
+            AggregateKindArg::Min => AggregateOp::Min(field.ok_or_else(|| anyhow!("--field required for min"))?.to_string()),
+            AggregateKindArg::Max => AggregateOp::Max(field.ok_or_else(|| anyhow!("--field required for max"))?.to_string()),
+        };
+        let gq = q.group_by(group_field).aggregate(op.clone());
+        let rows = db.execute_grouped_aggregation(gq)?;
+        let key = aggregate_result_key(&op);
+        let arr: Vec<JsonValue> = rows
+            .iter()
+            .map(|r| {
+                let mut m = Map::new();
+                let kv = r.key.first().map(|(_, v)| v.to_json()).unwrap_or(JsonValue::Null);
+                m.insert("key".to_string(), kv);
+                if let Some(v) = r.values.get(&key) {
+                    m.insert(key.clone(), json!(v));
+                }
+                JsonValue::Object(m)
+            })
+            .collect();
+        let elapsed = start_time.elapsed();
+        println!("{}", serde_json::to_string_pretty(&arr)?);
+        if show_time {
+            eprintln!("Execution time: {:?}", elapsed);
+        }
+        return Ok(());
+    }
 
     // The core now handles the O(N) scan automatically if no index matches
     let out = db.execute_aggregation(q)?;
@@ -1502,13 +1661,31 @@ struct ParsedFilter {
 
 fn parse_filter(input: &str) -> Result<ParsedFilter> {
     let parts: Vec<&str> = input.splitn(3, ':').collect();
-    if parts.len() != 3 {
+    if parts.len() < 2 {
         bail!("invalid filter '{input}', expected field:op:value");
     }
     let field = strip_wrapping_quotes(parts[0]).trim().to_string();
     let op = parse_operator(parts[1])?;
+    // Presence ops take no value: `age:isnull` or `age:isnull:` both work.
+    if matches!(op, Operator::IsNull | Operator::IsNotNull | Operator::Exists) {
+        return Ok(ParsedFilter { field, op, value: Value::Null });
+    }
+    if parts.len() != 3 {
+        bail!("invalid filter '{input}', expected field:op:value");
+    }
+    if op == Operator::ArrayAll {
+        // Element-predicate syntax: field:arrayall:<elem_op>:<value>
+        let raw = parts[2].trim();
+        let (elem_op_str, elem_val_str) = raw.split_once(':').ok_or_else(|| anyhow!("arrayall expects <op>:<value>, e.g. scores:arrayall:gt:5"))?;
+        let elem_op = parse_operator(elem_op_str.trim())?;
+        if matches!(elem_op, Operator::Near | Operator::Traverse | Operator::ArrayAll) {
+            bail!("arrayall element op must be a plain comparison");
+        }
+        let elem_val = parse_literal_for_operator(&elem_op, elem_val_str.trim())?;
+        return Ok(ParsedFilter { field, op, value: hakodb::query::filter::array_all_predicate(elem_op, elem_val) });
+    }
     
-    let value = if matches!(op, Operator::In | Operator::NotIn) {
+    let value = if matches!(op, Operator::In | Operator::NotIn | Operator::Between | Operator::ArrayContainsAll) {
         let val_str = parts[2].trim();
         
         // Ensure it has brackets
@@ -1526,6 +1703,9 @@ fn parse_filter(input: &str) -> Result<ParsedFilter> {
                 let trimmed = raw_item.trim();
                 // Use parse_literal but fallback to String if parsing fails (for pv1, etc)
                 items.push(parse_literal(trimmed).unwrap_or(Value::String(trimmed.to_string())));
+            }
+            if op == Operator::Between && items.len() != 2 {
+                bail!("between requires exactly [lo,hi]");
             }
             Value::Array(items)
         }
@@ -1589,6 +1769,15 @@ fn parse_operator(input: &str) -> Result<Operator> {
         "notin" | "not_in" => Ok(Operator::NotIn),
         "arraycontains" | "array_contains" => Ok(Operator::ArrayContains),
         "arraycontainsany" | "array_contains_any" => Ok(Operator::ArrayContainsAny),
+        "arraycontainsall" | "array_contains_all" => Ok(Operator::ArrayContainsAll),
+        "arrayalleq" | "array_all_eq" => Ok(Operator::ArrayAllEq),
+        "arrayall" | "array_all" => Ok(Operator::ArrayAll),
+        "between" => Ok(Operator::Between),
+        "like" => Ok(Operator::Like),
+        "endswith" | "ends_with" => Ok(Operator::EndsWith),
+        "isnull" | "is_null" => Ok(Operator::IsNull),
+        "isnotnull" | "is_not_null" => Ok(Operator::IsNotNull),
+        "exists" => Ok(Operator::Exists),
         "near" => Ok(Operator::Near),
         "traverse" => Ok(Operator::Traverse),
         other => bail!("unsupported operator: {other}"),
@@ -1621,7 +1810,7 @@ fn parse_cursor_values(input: &str) -> Result<Vec<Value>> {
 
 fn parse_literal_for_operator(op: &Operator, input: &str) -> Result<Value> {
     match op {
-        Operator::Contains | Operator::StartsWith | Operator::Match => {
+        Operator::Contains | Operator::StartsWith | Operator::EndsWith | Operator::Like | Operator::Match => {
             // Because we bypassed parse_literal, we manually strip quotes here
             Ok(Value::String(strip_wrapping_quotes(input).to_string()))
         }
@@ -2072,7 +2261,14 @@ fn execute_command(
             kind,
             field,
             filters,
-        } => run_aggregate(db, &collection, kind, field.as_deref(), &filters, show_time)?,
+            group_by,
+        } => run_aggregate(db, &collection, kind, field.as_deref(), &filters, group_by.as_deref(), show_time)?,
+        Commands::Hql {
+            script,
+            params,
+            output,
+        } => run_hql(db, &script, &params, output.as_deref(), show_count, show_time)?,
+        Commands::Schema { command } => run_schema(db, command)?,
         Commands::Watch { collection } => watch_collection(db, &collection)?,
         Commands::Seed {
             collection,
@@ -2571,6 +2767,54 @@ mod op_parse_tests {
     }
 
     #[test]
+    #[test]
+    fn parse_filter_new_ops() {
+        // Presence ops need no value (trailing colon optional).
+        let f = parse_filter("age:isnull").unwrap();
+        assert!(matches!(f.op, Operator::IsNull));
+        assert_eq!(f.value, Value::Null);
+        let f = parse_filter("age:isnotnull:").unwrap();
+        assert!(matches!(f.op, Operator::IsNotNull));
+        let f = parse_filter("age:exists").unwrap();
+        assert!(matches!(f.op, Operator::Exists));
+        // Between takes exactly [lo,hi].
+        let f = parse_filter("age:between:[1,5]").unwrap();
+        assert!(matches!(f.op, Operator::Between));
+        assert!(parse_filter("age:between:[1]").is_err());
+        // ArrayContainsAll shares the IN list syntax.
+        let f = parse_filter("tags:arraycontainsall:[a,b]").unwrap();
+        assert!(matches!(f.op, Operator::ArrayContainsAll));
+        // ArrayAll encodes the element predicate via the engine helper.
+        let f = parse_filter("scores:arrayall:gt:5").unwrap();
+        assert!(matches!(f.op, Operator::ArrayAll));
+        assert_eq!(f.value, hakodb::query::filter::array_all_predicate(Operator::Gt, Value::Int(5)));
+        assert!(parse_filter("scores:arrayall:near:5").is_err());
+        // Like/EndsWith parse as string operators.
+        let f = parse_filter("name:like:a%").unwrap();
+        assert!(matches!(f.op, Operator::Like));
+        let f = parse_filter("name:endswith:son").unwrap();
+        assert!(matches!(f.op, Operator::EndsWith));
+    }
+
+    #[test]
+    fn parse_hql_params_values() {
+        let p = parse_hql_params(&[
+            "min=18".into(),
+            "name=alice".into(),
+            "flag=true".into(),
+            "obj={\"a\":1}".into(),
+            "list=[1,2]".into(),
+        ])
+        .unwrap();
+        assert_eq!(p.get("min"), Some(&Value::Int(18)));
+        assert_eq!(p.get("name"), Some(&Value::String("alice".into())));
+        assert_eq!(p.get("flag"), Some(&Value::Bool(true)));
+        assert!(matches!(p.get("obj"), Some(Value::Map(_))));
+        assert!(matches!(p.get("list"), Some(Value::Array(_))));
+        assert!(parse_hql_params(&["noequals".into()]).is_err());
+        assert!(parse_hql_params(&["=x".into()]).is_err());
+    }
+
     fn emit_json_file_bytes_are_unchanged() {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
