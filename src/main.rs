@@ -122,6 +122,9 @@ enum Commands {
         /// (possibly nested) collection path.
         #[arg(long = "full-path")]
         full_path: bool,
+        /// Render the document as a table instead of JSON
+        #[arg(long)]
+        table: bool,
     },
     /// Create/replace a document from JSON object
     Set {
@@ -255,6 +258,9 @@ enum Commands {
         /// Read JSON payload from file
         #[arg(long)]
         fromfile: Option<String>,
+        /// Render results as a table instead of JSON
+        #[arg(long)]
+        table: bool,
     },
     /// Aggregations: count | sum | avg | min | max
     Aggregate {
@@ -268,6 +274,9 @@ enum Commands {
         /// Group rows by this field (grouped aggregation)
         #[arg(long = "group-by")]
         group_by: Option<String>,
+        /// Render results as a table instead of JSON
+        #[arg(long)]
+        table: bool,
     },
     /// Run an HQL script (SELECT; parameters bind as values via --param)
     Hql {
@@ -278,6 +287,9 @@ enum Commands {
         /// Write JSON output to file path
         #[arg(long)]
         output: Option<String>,
+        /// Render results as a table instead of JSON
+        #[arg(long)]
+        table: bool,
     },
     /// Per-collection schema management (engine gate: defaults + validation)
     Schema {
@@ -895,6 +907,103 @@ fn emit_json<T: Serialize + ?Sized>(value: &T, output: Option<&str>) -> Result<(
     Ok(())
 }
 
+/// Table rendering for query/hql/get results (--table): columns are
+/// `id` first, then the union of object keys in first-seen order.
+/// Cells are compact JSON scalars/text; arrays/objects render compact
+/// and every cell truncates at 40 chars. Empty result → `(0 rows)`.
+fn render_table(rows: &[JsonValue]) -> String {
+    fn cell_text(v: &JsonValue) -> String {
+        let s = match v {
+            JsonValue::Null => "null".to_string(),
+            JsonValue::Bool(b) => b.to_string(),
+            JsonValue::Number(n) => n.to_string(),
+            JsonValue::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        if s.chars().count() > 40 {
+            let cut: String = s.chars().take(39).collect();
+            format!("{cut}…")
+        } else {
+            s
+        }
+    }
+    if rows.is_empty() {
+        return "(0 rows)\n".to_string();
+    }
+    let mut headers: Vec<String> = Vec::new();
+    if rows.iter().any(|r| r.as_object().is_some_and(|o| o.contains_key("id"))) {
+        headers.push("id".to_string());
+    }
+    for r in rows {
+        match r.as_object() {
+            Some(o) => {
+                for k in o.keys() {
+                    if k != "id" && !headers.iter().any(|h| h == k) {
+                        headers.push(k.clone());
+                    }
+                }
+            }
+            None => {
+                if headers.is_empty() {
+                    headers.push("value".to_string());
+                }
+            }
+        }
+    }
+    let cell = |r: &JsonValue, h: &str| -> String {
+        match r.as_object() {
+            Some(o) => o.get(h).map(cell_text).unwrap_or_default(),
+            None => cell_text(r),
+        }
+    };
+    let widths: Vec<usize> = headers
+        .iter()
+        .map(|h| {
+            rows.iter()
+                .map(|r| cell(r, h).chars().count())
+                .max()
+                .unwrap_or(0)
+                .max(h.chars().count())
+                .min(40)
+        })
+        .collect();
+    let fmt_row = |cells: &[String]| -> String {
+        cells
+            .iter()
+            .zip(&widths)
+            .map(|(c, w)| format!("{:<width$}", c, width = w))
+            .collect::<Vec<_>>()
+            .join("  ")
+            .trim_end()
+            .to_string()
+    };
+    let mut out = String::new();
+    out.push_str(&fmt_row(&headers));
+    out.push('\n');
+    out.push_str(&widths.iter().map(|w| "-".repeat(*w)).collect::<Vec<_>>().join("  "));
+    out.push('\n');
+    for r in rows {
+        let cells: Vec<String> = headers.iter().map(|h| cell(r, h)).collect();
+        out.push_str(&fmt_row(&cells));
+        out.push('\n');
+    }
+    out
+}
+
+fn emit_rows(rows: Vec<JsonValue>, output: Option<&str>, table: bool) -> Result<()> {
+    if table {
+        let text = render_table(&rows);
+        match output {
+            Some(path) => std::fs::write(path, text)
+                .with_context(|| format!("failed to write output file: {path}"))?,
+            None => print!("{text}"),
+        }
+        Ok(())
+    } else {
+        emit_json(&JsonValue::Array(rows), output)
+    }
+}
+
 fn list_collections(db: &Hako) -> Result<()> {
     let cols = db.list_collections()?;
     let marked: Vec<String> = cols.into_iter()
@@ -947,7 +1056,8 @@ fn get_doc(
     is_set: bool,
     data: Option<&str>,
     show_time: bool,
-    full_path: bool
+    full_path: bool,
+    show_table: bool
 ) -> Result<()> {
     let start_time = Instant::now();
     let (collection, doc_id, fields) = split_doc_path_with_fields(path, full_path)?;
@@ -970,7 +1080,17 @@ fn get_doc(
         set_doc(db, path, data.expect("Should not empty"), true, false, false, full_path)?;
     }
     let elapsed = start_time.elapsed();
-    emit_json(&out, output)?;
+    if show_table && out.is_object() {
+        emit_rows(vec![out], output, true)?;
+    } else if show_table && out.is_null() {
+        match output {
+            Some(path) => std::fs::write(path, "(not found)\n")
+                .with_context(|| format!("failed to write output file: {path}"))?,
+            None => println!("(not found)"),
+        }
+    } else {
+        emit_json(&out, output)?;
+    }
     if show_time {
         eprintln!("Execution time: {:?}", elapsed);
     }
@@ -1219,7 +1339,8 @@ fn run_query(
     set_action: bool,
     action_data: Option<&str>,
     show_count: bool,
-    show_time: bool
+    show_time: bool,
+    show_table: bool
 ) -> Result<()> {
     let start_time = Instant::now();
     let mut q = Query::new(collection);
@@ -1313,7 +1434,7 @@ fn run_query(
             })
             .collect();
         let elapsed = start_time.elapsed();
-        emit_json(&JsonValue::Array(agg_results), output)?;
+        emit_rows(agg_results, output, show_table)?;
         if show_time {
             eprintln!("Execution time: {:?}", elapsed);
         }
@@ -1326,7 +1447,11 @@ fn run_query(
         let rows = db.query_projected(q, &fields)?;
         let elapsed = start_time.elapsed();
         let cnt = rows.len();
-        emit_json(&ProjectedRows(&rows), output)?;
+        if show_table {
+            emit_rows(rows.iter().map(|(id, fields)| projected_to_json(id, fields.clone())).collect(), output, true)?;
+        } else {
+            emit_json(&ProjectedRows(&rows), output)?;
+        }
         if show_count { eprintln!("Results count: {}", cnt); }
         if show_time {
             eprintln!("Execution time: {:?}", elapsed);
@@ -1335,7 +1460,11 @@ fn run_query(
         let rows = db.query(q)?;
         let elapsed = start_time.elapsed();
         let cnt = rows.len();
-        emit_json(&QueryRows(&rows), output)?;
+        if show_table {
+            emit_rows(rows.iter().map(|(id, doc)| doc_to_json(id, doc)).collect(), output, true)?;
+        } else {
+            emit_json(&QueryRows(&rows), output)?;
+        }
         if show_count { eprintln!("Results count: {}", cnt); }
         if show_time {
             eprintln!("Execution time: {:?}", elapsed);
@@ -1383,6 +1512,7 @@ fn run_hql(
     output: Option<&str>,
     show_count: bool,
     show_time: bool,
+    show_table: bool,
 ) -> Result<()> {
     let start_time = Instant::now();
     let p = parse_hql_params(params)?;
@@ -1399,7 +1529,7 @@ fn run_hql(
         })
         .collect();
     let cnt = arr.len();
-    emit_json(&JsonValue::Array(arr), output)?;
+    emit_rows(arr, output, show_table)?;
     if show_count {
         eprintln!("Results count: {cnt}");
     }
@@ -1447,7 +1577,8 @@ fn run_aggregate(
     field: Option<&str>,
     filters: &[String],
     group_by: Option<&str>,
-    show_time: bool
+    show_time: bool,
+    show_table: bool
 ) -> Result<()> {
     let start_time = Instant::now();
     let mut q = Query::new(collection);
@@ -1501,7 +1632,11 @@ fn run_aggregate(
             })
             .collect();
         let elapsed = start_time.elapsed();
-        println!("{}", serde_json::to_string_pretty(&arr)?);
+        if show_table {
+            emit_rows(arr, None, true)?;
+        } else {
+            println!("{}", serde_json::to_string_pretty(&arr)?);
+        }
         if show_time {
             eprintln!("Execution time: {:?}", elapsed);
         }
@@ -1511,7 +1646,15 @@ fn run_aggregate(
     // The core now handles the O(N) scan automatically if no index matches
     let out = db.execute_aggregation(q)?;
     let elapsed = start_time.elapsed();
-    println!("{}", serde_json::to_string_pretty(&out)?);
+    if show_table {
+        let mut m = Map::new();
+        for (k, v) in &out {
+            m.insert(k.clone(), json!(v));
+        }
+        emit_rows(vec![JsonValue::Object(m)], None, true)?;
+    } else {
+        println!("{}", serde_json::to_string_pretty(&out)?);
+    }
     if show_time {
         eprintln!("Execution time: {:?}", elapsed);
     }
@@ -1672,9 +1815,10 @@ fn run_rest(
                     false,
                     None,
                     false,
+                    false,
                     false
                 ),
-                2 => get_doc(db, path, None, false, None, false, false),
+                2 => get_doc(db, path, None, false, None, false, false, false),
                 _ => bail!("unsupported path depth for GET"),
             }
         }
@@ -2211,13 +2355,14 @@ fn execute_command(
             fromfile,
             data,
             full_path,
+            table,
         } => {
             let payload = if set {
                 Some(read_payload_input(data.as_deref(), fromfile.as_deref())?)
             } else {
                 None
             };
-            get_doc(db, &path, output.as_deref(), set, payload.as_deref(), show_time, full_path)?
+            get_doc(db, &path, output.as_deref(), set, payload.as_deref(), show_time, full_path, table)?
         }
         Commands::Set {
             path,
@@ -2282,6 +2427,7 @@ fn execute_command(
             data,
             fromfile,
             defer_blobs,
+            table,
         } => {
             let payload = if set {
                 Some(read_payload_input(data.as_deref(), fromfile.as_deref())?)
@@ -2311,7 +2457,8 @@ fn execute_command(
                 set,
                 payload.as_deref(),
                 show_count,
-                show_time
+                show_time,
+                table
             )?
         }
         Commands::Aggregate {
@@ -2320,12 +2467,14 @@ fn execute_command(
             field,
             filters,
             group_by,
-        } => run_aggregate(db, &collection, kind, field.as_deref(), &filters, group_by.as_deref(), show_time)?,
+            table,
+        } => run_aggregate(db, &collection, kind, field.as_deref(), &filters, group_by.as_deref(), show_time, table)?,
         Commands::Hql {
             script,
             params,
             output,
-        } => run_hql(db, &script, &params, output.as_deref(), show_count, show_time)?,
+            table,
+        } => run_hql(db, &script, &params, output.as_deref(), show_count, show_time, table)?,
         Commands::Schema { command } => run_schema(db, command)?,
         Commands::Watch { collection } => watch_collection(db, &collection)?,
         Commands::Seed {
@@ -2601,7 +2750,7 @@ fn repl_loop(
                         if line.ends_with(';') {
                             let script = hql_buf.trim().trim_end_matches(';').trim().to_string();
                             hql_buf.clear();
-                            if let Err(e) = run_hql(db, &script, &[], None, false, false) {
+                            if let Err(e) = run_hql(db, &script, &[], None, false, false, false) {
                                 println!("Error: {e}");
                             }
                         }
@@ -2928,6 +3077,28 @@ mod op_parse_tests {
         assert!(matches!(f.op, Operator::Like));
         let f = parse_filter("name:endswith:son").unwrap();
         assert!(matches!(f.op, Operator::EndsWith));
+    }
+
+    #[test]
+    fn render_table_shapes() {
+        let rows = vec![
+            serde_json::json!({"id": "a", "title": "Hello", "n": 42, "tags": ["x", "y"], "v": null}),
+            serde_json::json!({"id": "b", "title": "Hi", "extra": true}),
+        ];
+        let out = render_table(&rows);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines[0], "id  n   tags       title  v     extra");
+        assert!(lines[1].starts_with("--"));
+        assert!(lines[2].contains("a") && lines[2].contains("Hello") && lines[2].contains("42"));
+        assert!(lines[2].contains("[\"x\",\"y\"]"), "compact array cell: {}", lines[2]);
+        assert!(lines[2].contains("null"));
+        assert!(lines[3].contains("b") && lines[3].contains("true"));
+        // empty + scalars + truncation
+        assert_eq!(render_table(&[]), "(0 rows)\n");
+        let scalars = render_table(&[serde_json::json!(1), serde_json::json!("two")]);
+        assert!(scalars.starts_with("value"));
+        let long = render_table(&[serde_json::json!({"s": "x".repeat(50)})]);
+        assert!(long.contains('…') && !long.contains(&"x".repeat(45)));
     }
 
     #[test]
