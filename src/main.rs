@@ -1366,6 +1366,13 @@ fn parse_hql_params(specs: &[String]) -> Result<HqlParams> {
 }
 
 /// Run an HQL script and print rows as `[{id, ...fields}]` JSON.
+/// Free-form HQL detection for the serve REPL: a bare SELECT line runs
+/// as HQL without the `hql` command prefix (sqlite-style shell).
+fn is_hql_start(line: &str) -> bool {
+    let first = line.split_whitespace().next().unwrap_or("");
+    first.eq_ignore_ascii_case("select")
+}
+
 fn run_hql(
     db: &Hako,
     script: &str,
@@ -2591,6 +2598,7 @@ async fn serve_async(cli: &Cli, p: ServeParams) -> Result<()> {
         };
 
         println!("hakocli v{} - server active", env!("CARGO_PKG_VERSION"));
+        println!("  HQL: type SELECT ... ; for free-form HQL (multi-line ok), or hql 'SELECT ...' one-shot");
         println!("  Node ID: {}", node_id);
 
         #[cfg(feature = "net-sync")]
@@ -2604,6 +2612,7 @@ async fn serve_async(cli: &Cli, p: ServeParams) -> Result<()> {
         }
 
         let mut rl = DefaultEditor::new().map_err(|e| anyhow!("Readline error: {}", e))?;
+        let mut hql_buf = String::new();
 
         loop {
             let mut status_str = String::from("Standalone");
@@ -2623,7 +2632,11 @@ async fn serve_async(cli: &Cli, p: ServeParams) -> Result<()> {
                 }
             }
 
-            let prompt = format!("hakocli({} | {}) > ", node_id, status_str);
+            let prompt = if hql_buf.is_empty() {
+                format!("hakocli({} | {}) > ", node_id, status_str)
+            } else {
+                "hakocli ... > ".to_string()
+            };
 
             match rl.readline(&prompt) {
                 Ok(line) => {
@@ -2631,8 +2644,22 @@ async fn serve_async(cli: &Cli, p: ServeParams) -> Result<()> {
                     if line.is_empty() {
                         continue;
                     }
-                    if line == "exit" || line == "quit" {
+                    if hql_buf.is_empty() && (line == "exit" || line == "quit") {
                         break;
+                    }
+                    // Free-form HQL: bare SELECT starts a script;
+                    // accumulate lines until ';'-terminated, then run.
+                    if !hql_buf.is_empty() || is_hql_start(line) {
+                        hql_buf.push_str(line);
+                        hql_buf.push(' ');
+                        if line.ends_with(';') {
+                            let script = hql_buf.trim().trim_end_matches(';').trim().to_string();
+                            hql_buf.clear();
+                            if let Err(e) = run_hql(&db, &script, &[], None, false, false) {
+                                println!("Error: {e}");
+                            }
+                        }
+                        continue;
                     }
 
                     let _ = rl.add_history_entry(line);
@@ -2870,6 +2897,16 @@ mod op_parse_tests {
         assert!(matches!(f.op, Operator::Like));
         let f = parse_filter("name:endswith:son").unwrap();
         assert!(matches!(f.op, Operator::EndsWith));
+    }
+
+    #[test]
+    fn hql_start_detection() {
+        assert!(is_hql_start("SELECT * FROM media"));
+        assert!(is_hql_start("  select title from media"));
+        assert!(is_hql_start("SeLeCt 1"));
+        assert!(!is_hql_start("selection of things"));
+        assert!(!is_hql_start("get media/m1"));
+        assert!(!is_hql_start(""));
     }
 
     #[test]
