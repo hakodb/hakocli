@@ -366,6 +366,9 @@ enum Commands {
         #[arg(long)]
         token: Option<String>,
     },
+    /// Interactive shell without sync: free-form HQL (SELECT ... ;) plus
+    /// all other commands, no node identity or mesh required
+    Shell,
 }
 
 #[derive(Subcommand, Debug)]
@@ -2146,6 +2149,13 @@ fn execute_command(
     show_count: bool,
 ) -> Result<()> {
     match command {
+        Commands::Shell => {
+            println!("hakocli v{} - shell (no sync)", env!("CARGO_PKG_VERSION"));
+            println!("  DB: {_db_path}");
+            println!("  HQL: type SELECT ... ; for free-form HQL (multi-line ok), or hql 'SELECT ...' one-shot");
+            repl_loop(db, _db_path, show_time, show_count, None, _db_path, &|| "Standalone".to_string())?;
+            let _ = db.flush();
+        }
         Commands::Collections => list_collections(db)?,
         Commands::CollectionLocal { collection, off } => {
             db.set_collection_local(&collection, !off);
@@ -2549,6 +2559,89 @@ fn format_sync_status(status: SyncStatus) -> &'static str {
     }
 }
 
+
+/// Shared interactive REPL loop for `serve` and `shell` (#hql-shell):
+/// bare SELECT lines run as free-form HQL (accumulated until ';'),
+/// everything else parses as a normal CLI command. `status` renders
+/// the prompt's right-hand label per iteration.
+fn repl_loop(
+    db: &Hako,
+    db_path: &str,
+    base_time: bool,
+    base_count: bool,
+    net: Option<&NetSyncer>,
+    label: &str,
+    status: &dyn Fn() -> String,
+) -> Result<()> {
+        let mut rl = DefaultEditor::new().map_err(|e| anyhow!("Readline error: {}", e))?;
+        let mut hql_buf = String::new();
+
+        loop {
+            let status_str = status();
+            let prompt = if hql_buf.is_empty() {
+                format!("hakocli({} | {}) > ", label, status_str)
+            } else {
+                "hakocli ... > ".to_string()
+            };
+
+            match rl.readline(&prompt) {
+                Ok(line) => {
+                    let line = line.trim();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    if hql_buf.is_empty() && (line == "exit" || line == "quit") {
+                        break;
+                    }
+                    // Free-form HQL: bare SELECT starts a script;
+                    // accumulate lines until ';'-terminated, then run.
+                    if !hql_buf.is_empty() || is_hql_start(line) {
+                        hql_buf.push_str(line);
+                        hql_buf.push(' ');
+                        if line.ends_with(';') {
+                            let script = hql_buf.trim().trim_end_matches(';').trim().to_string();
+                            hql_buf.clear();
+                            if let Err(e) = run_hql(db, &script, &[], None, false, false) {
+                                println!("Error: {e}");
+                            }
+                        }
+                        continue;
+                    }
+
+                    let _ = rl.add_history_entry(line);
+                    // sqlite-style tolerance: a trailing ';' on a plain
+                    // command line is not part of the last argument.
+                    let line = line.trim_end_matches(';').trim_end();
+                    let cmd_str = format!("hakocli {}", line);
+                    let args = shlex::split(&cmd_str).unwrap_or_default();
+
+                    match Cli::try_parse_from(args) {
+                        Ok(repl_cli) => {
+                            if let Err(e) = execute_command(
+                                db,
+                                repl_cli.command,
+                                db_path,
+                                DurabilityArg::OnCommit,
+                                net,
+                                repl_cli.time || base_time,
+                                repl_cli.count || base_count,
+                            ) {
+                                println!("Error: {e}");
+                            }
+                        }
+                        Err(e) => println!("{}", e),
+                    }
+                }
+                Err(ReadlineError::Interrupted) | Err(ReadlineError::Eof) => break,
+                Err(err) => {
+                    println!("Readline Error: {:?}", err);
+                    break;
+                }
+            }
+        }
+    Ok(())
+}
+
 async fn serve_async(cli: &Cli, p: ServeParams) -> Result<()> {
     let ServeParams {
         port,
@@ -2611,18 +2704,13 @@ async fn serve_async(cli: &Cli, p: ServeParams) -> Result<()> {
             println!("  Cloud Sync: active [{}]", desc);
         }
 
-        let mut rl = DefaultEditor::new().map_err(|e| anyhow!("Readline error: {}", e))?;
-        let mut hql_buf = String::new();
-
-        loop {
+        let status_fn = || {
             let mut status_str = String::from("Standalone");
-
             #[cfg(feature = "net-sync")]
             if let Some(ref net) = net_syncer {
                 let status = net.status();
                 status_str = format!("LAN:{} (Peers:{})", format_sync_status(status.status), status.peer_count);
             }
-
             #[cfg(feature = "cloud-sync")]
             if let Some((_, ref desc)) = cloud_syncer {
                 if status_str == "Standalone" {
@@ -2631,70 +2719,13 @@ async fn serve_async(cli: &Cli, p: ServeParams) -> Result<()> {
                     status_str = format!("Hybrid [{}+Cloud]", status_str);
                 }
             }
-
-            let prompt = if hql_buf.is_empty() {
-                format!("hakocli({} | {}) > ", node_id, status_str)
-            } else {
-                "hakocli ... > ".to_string()
-            };
-
-            match rl.readline(&prompt) {
-                Ok(line) => {
-                    let line = line.trim();
-                    if line.is_empty() {
-                        continue;
-                    }
-                    if hql_buf.is_empty() && (line == "exit" || line == "quit") {
-                        break;
-                    }
-                    // Free-form HQL: bare SELECT starts a script;
-                    // accumulate lines until ';'-terminated, then run.
-                    if !hql_buf.is_empty() || is_hql_start(line) {
-                        hql_buf.push_str(line);
-                        hql_buf.push(' ');
-                        if line.ends_with(';') {
-                            let script = hql_buf.trim().trim_end_matches(';').trim().to_string();
-                            hql_buf.clear();
-                            if let Err(e) = run_hql(&db, &script, &[], None, false, false) {
-                                println!("Error: {e}");
-                            }
-                        }
-                        continue;
-                    }
-
-                    let _ = rl.add_history_entry(line);
-                    let cmd_str = format!("hakocli {}", line);
-                    let args = shlex::split(&cmd_str).unwrap_or_default();
-
-                    match Cli::try_parse_from(args) {
-                        Ok(repl_cli) => {
-                            #[cfg(feature = "net-sync")]
-                            let net_ref = net_syncer.as_ref();
-                            #[cfg(not(feature = "net-sync"))]
-                            let net_ref = None;
-
-                            if let Err(e) = execute_command(
-                                &db,
-                                repl_cli.command,
-                                cli_db(cli),
-                                cli.durability.unwrap_or(DurabilityArg::OnCommit),
-                                net_ref,
-                                repl_cli.time || cli.time,
-                                repl_cli.count || cli.count,
-                            ) {
-                                println!("Error: {e}");
-                            }
-                        }
-                        Err(e) => println!("{}", e),
-                    }
-                }
-                Err(ReadlineError::Interrupted) | Err(ReadlineError::Eof) => break,
-                Err(err) => {
-                    println!("Readline Error: {:?}", err);
-                    break;
-                }
-            }
-        }
+            status_str
+        };
+        #[cfg(feature = "net-sync")]
+        let net_arg = net_syncer.as_ref();
+        #[cfg(not(feature = "net-sync"))]
+        let net_arg = None;
+        repl_loop(&db, cli_db(cli), cli.time, cli.count, net_arg, &node_id, &status_fn)?;
 
         if let Some(net) = net_syncer {
             net.stop();
