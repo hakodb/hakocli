@@ -918,20 +918,36 @@ fn emit_json<T: Serialize + ?Sized>(value: &T, output: Option<&str>) -> Result<(
 /// `id` first, then the union of object keys in first-seen order.
 /// Cells are compact JSON scalars/text; arrays/objects render compact
 /// and every cell truncates at 40 chars. Empty result → `(0 rows)`.
+fn term_width() -> usize {
+    std::env::var("COLUMNS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|w| *w >= 20)
+        .unwrap_or(120)
+}
+
 fn render_table(rows: &[JsonValue]) -> String {
+    render_table_width(rows, term_width())
+}
+
+fn render_table_width(rows: &[JsonValue], max_width: usize) -> String {
     fn cell_text(v: &JsonValue) -> String {
-        let s = match v {
+        match v {
             JsonValue::Null => "null".to_string(),
             JsonValue::Bool(b) => b.to_string(),
             JsonValue::Number(n) => n.to_string(),
             JsonValue::String(s) => s.clone(),
             other => other.to_string(),
-        };
-        if s.chars().count() > 40 {
-            let cut: String = s.chars().take(39).collect();
-            format!("{cut}…")
+        }
+    }
+    fn truncate(s: &str, width: usize) -> String {
+        if s.chars().count() <= width {
+            s.to_string()
+        } else if width <= 1 {
+            "…".to_string()
         } else {
-            s
+            let cut: String = s.chars().take(width - 1).collect();
+            format!("{cut}…")
         }
     }
     if rows.is_empty() {
@@ -963,7 +979,7 @@ fn render_table(rows: &[JsonValue]) -> String {
             None => cell_text(r),
         }
     };
-    let widths: Vec<usize> = headers
+    let mut widths: Vec<usize> = headers
         .iter()
         .map(|h| {
             rows.iter()
@@ -974,11 +990,23 @@ fn render_table(rows: &[JsonValue]) -> String {
                 .min(40)
         })
         .collect();
+    // Shrink-to-fit: water-fill the widest columns down toward a floor
+    // until the table fits max_width (2-space gutters between columns).
+    let ncols = widths.len();
+    if ncols > 0 {
+        let budget = max_width.saturating_sub(2 * (ncols - 1));
+        let floor = (budget / ncols).max(1).min(6);
+        while widths.iter().sum::<usize>() > budget {
+            let Some(i) = widths.iter().enumerate().max_by_key(|(_, w)| *w).map(|(i, _)| i) else { break };
+            if widths[i] <= floor { break; }
+            widths[i] -= 1;
+        }
+    }
     let fmt_row = |cells: &[String]| -> String {
         cells
             .iter()
             .zip(&widths)
-            .map(|(c, w)| format!("{:<width$}", c, width = w))
+            .map(|(c, w)| format!("{:<width$}", truncate(c, *w), width = w))
             .collect::<Vec<_>>()
             .join("  ")
             .trim_end()
@@ -996,7 +1024,6 @@ fn render_table(rows: &[JsonValue]) -> String {
     }
     out
 }
-
 fn emit_rows(rows: Vec<JsonValue>, output: Option<&str>, table: bool) -> Result<()> {
     if table {
         let text = render_table(&rows);
@@ -2759,6 +2786,7 @@ fn repl_loop(
                         if line.ends_with(';') {
                             let script = hql_buf.trim().trim_end_matches(';').trim().to_string();
                             hql_buf.clear();
+                            let _ = rl.add_history_entry(format!("{script};"));
                             if let Err(e) = run_hql(db, &script, &[], None, false, false, base_table) {
                                 println!("Error: {e}");
                             }
@@ -3087,6 +3115,23 @@ mod op_parse_tests {
         assert!(matches!(f.op, Operator::Like));
         let f = parse_filter("name:endswith:son").unwrap();
         assert!(matches!(f.op, Operator::EndsWith));
+    }
+
+    #[test]
+    fn render_table_shrinks_to_fit() {
+        let row = serde_json::json!({
+            "id": "x1", "alpha": "aaaaaaaaaaaaaaaaaaaa", "beta": "bbbbbbbbbbbbbbbbbbbb",
+            "gamma": "cccccccccccccccccccc", "delta": "dddddddddddddddddddd",
+            "epsilon": "eeeeeeeeeeeeeeeeeeee", "zeta": "ffffffffffffffffffff"
+        });
+        let out = render_table_width(&[row], 48);
+        for line in out.lines() {
+            assert!(line.chars().count() <= 48, "line wider than 48: {line:?}");
+        }
+        assert!(out.contains('…'), "cells truncated with ellipsis:\n{out}");
+        // Wide budget keeps natural widths (no ellipsis for short cells).
+        let wide = render_table_width(&[serde_json::json!({"id": "x1", "a": "hello"})], 200);
+        assert!(wide.contains("hello") && !wide.contains('…'));
     }
 
     #[test]
