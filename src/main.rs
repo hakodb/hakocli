@@ -991,10 +991,11 @@ fn render_table_width(rows: &[JsonValue], max_width: usize) -> String {
         })
         .collect();
     // Shrink-to-fit: water-fill the widest columns down toward a floor
-    // until the table fits max_width (2-space gutters between columns).
+    // until the table fits max_width (3-char " | " gutters between
+    // columns).
     let ncols = widths.len();
     if ncols > 0 {
-        let budget = max_width.saturating_sub(2 * (ncols - 1));
+        let budget = max_width.saturating_sub(3 * (ncols - 1));
         let floor = (budget / ncols).max(1).min(6);
         while widths.iter().sum::<usize>() > budget {
             let Some(i) = widths.iter().enumerate().max_by_key(|(_, w)| *w).map(|(i, _)| i) else { break };
@@ -1008,14 +1009,14 @@ fn render_table_width(rows: &[JsonValue], max_width: usize) -> String {
             .zip(&widths)
             .map(|(c, w)| format!("{:<width$}", truncate(c, *w), width = w))
             .collect::<Vec<_>>()
-            .join("  ")
+            .join(" | ")
             .trim_end()
             .to_string()
     };
     let mut out = String::new();
     out.push_str(&fmt_row(&headers));
     out.push('\n');
-    out.push_str(&widths.iter().map(|w| "-".repeat(*w)).collect::<Vec<_>>().join("  "));
+    out.push_str(&widths.iter().map(|w| "-".repeat(*w)).collect::<Vec<_>>().join("-+-"));
     out.push('\n');
     for r in rows {
         let cells: Vec<String> = headers.iter().map(|h| cell(r, h)).collect();
@@ -3142,7 +3143,7 @@ mod op_parse_tests {
         ];
         let out = render_table(&rows);
         let lines: Vec<&str> = out.lines().collect();
-        assert_eq!(lines[0], "id  n   tags       title  v     extra");
+        assert_eq!(lines[0], "id | n  | tags      | title | v    | extra");
         assert!(lines[1].starts_with("--"));
         assert!(lines[2].contains("a") && lines[2].contains("Hello") && lines[2].contains("42"));
         assert!(lines[2].contains("[\"x\",\"y\"]"), "compact array cell: {}", lines[2]);
