@@ -59,6 +59,12 @@ struct Cli {
     #[arg(long, global = true)]
     count: bool,
 
+    /// Render tabular results as a table instead of JSON (session
+    /// default for query/hql/get/aggregate; per-command --table also
+    /// works and wins locally)
+    #[arg(long, global = true)]
+    table: bool,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -753,6 +759,7 @@ fn main() -> Result<()> {
         None,
         cli.time,
         cli.count,
+        cli.table,
     )
 }
 
@@ -2291,13 +2298,14 @@ fn execute_command(
     net: Option<&NetSyncer>,
     show_time: bool,   // New parameter
     show_count: bool,
+    show_table: bool,
 ) -> Result<()> {
     match command {
         Commands::Shell => {
             println!("hakocli v{} - shell (no sync)", env!("CARGO_PKG_VERSION"));
             println!("  DB: {_db_path}");
             println!("  HQL: type SELECT ... ; for free-form HQL (multi-line ok), or hql 'SELECT ...' one-shot");
-            repl_loop(db, _db_path, show_time, show_count, None, _db_path, &|| "Standalone".to_string())?;
+            repl_loop(db, _db_path, show_time, show_count, show_table, None, _db_path, &|| "Standalone".to_string())?;
             let _ = db.flush();
         }
         Commands::Collections => list_collections(db)?,
@@ -2362,7 +2370,7 @@ fn execute_command(
             } else {
                 None
             };
-            get_doc(db, &path, output.as_deref(), set, payload.as_deref(), show_time, full_path, table)?
+            get_doc(db, &path, output.as_deref(), set, payload.as_deref(), show_time, full_path, table || show_table)?
         }
         Commands::Set {
             path,
@@ -2458,7 +2466,7 @@ fn execute_command(
                 payload.as_deref(),
                 show_count,
                 show_time,
-                table
+                table || show_table
             )?
         }
         Commands::Aggregate {
@@ -2468,13 +2476,13 @@ fn execute_command(
             filters,
             group_by,
             table,
-        } => run_aggregate(db, &collection, kind, field.as_deref(), &filters, group_by.as_deref(), show_time, table)?,
+        } => run_aggregate(db, &collection, kind, field.as_deref(), &filters, group_by.as_deref(), show_time, table || show_table)?,
         Commands::Hql {
             script,
             params,
             output,
             table,
-        } => run_hql(db, &script, &params, output.as_deref(), show_count, show_time, table)?,
+        } => run_hql(db, &script, &params, output.as_deref(), show_count, show_time, table || show_table)?,
         Commands::Schema { command } => run_schema(db, command)?,
         Commands::Watch { collection } => watch_collection(db, &collection)?,
         Commands::Seed {
@@ -2718,6 +2726,7 @@ fn repl_loop(
     db_path: &str,
     base_time: bool,
     base_count: bool,
+    base_table: bool,
     net: Option<&NetSyncer>,
     label: &str,
     status: &dyn Fn() -> String,
@@ -2750,7 +2759,7 @@ fn repl_loop(
                         if line.ends_with(';') {
                             let script = hql_buf.trim().trim_end_matches(';').trim().to_string();
                             hql_buf.clear();
-                            if let Err(e) = run_hql(db, &script, &[], None, false, false, false) {
+                            if let Err(e) = run_hql(db, &script, &[], None, false, false, base_table) {
                                 println!("Error: {e}");
                             }
                         }
@@ -2774,6 +2783,7 @@ fn repl_loop(
                                 net,
                                 repl_cli.time || base_time,
                                 repl_cli.count || base_count,
+                                repl_cli.table || base_table,
                             ) {
                                 println!("Error: {e}");
                             }
@@ -2874,7 +2884,7 @@ async fn serve_async(cli: &Cli, p: ServeParams) -> Result<()> {
         let net_arg = net_syncer.as_ref();
         #[cfg(not(feature = "net-sync"))]
         let net_arg = None;
-        repl_loop(&db, cli_db(cli), cli.time, cli.count, net_arg, &node_id, &status_fn)?;
+        repl_loop(&db, cli_db(cli), cli.time, cli.count, cli.table, net_arg, &node_id, &status_fn)?;
 
         if let Some(net) = net_syncer {
             net.stop();
