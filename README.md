@@ -124,6 +124,48 @@ hakocli --db ./demo.db get bench/b_121
 hakocli --db ./demo.db hql "SELECT name, age FROM users WHERE age >= $min ORDER BY age DESC LIMIT 10" --param min=18
 hakocli --db ./demo.db hql 'SELECT name FROM users WHERE scores ALL WHERE > 30'
 
+#### HQL query language
+
+HQL runs in-process against the database opened by the CLI; it is not an HTTP
+or gateway endpoint. Projection, filtering, ordering, limit/offset and bound
+parameters use the same engine planner as the other commands. Parameters bind
+as values rather than being interpolated into the script:
+
+```bash
+hakocli --db ./demo.db hql 'SELECT name, age FROM users WHERE age >= $min ORDER BY age DESC LIMIT 10' --param min=18
+```
+
+`FROM collection/id` is a point read. It returns at most one row and pushes
+the requested projection down into the document read:
+
+```bash
+hakocli --db ./demo.db hql 'SELECT name FROM users/u1'
+```
+
+Expressions must have an alias with `AS`. `timestamp()` requires an explicit
+timezone and returns epoch microseconds:
+
+```bash
+hakocli --db ./demo.db hql 'SELECT age * 2 AS double FROM users/u1'
+hakocli --db ./demo.db hql "SELECT timestamp('2026-01-01T00:00:00Z') AS ts FROM users/u1"
+```
+
+An `id` column is included in result rows. A projected field that is absent
+from a document is omitted from that row rather than being emitted as `null`.
+
+Collection names containing `/` use a quoted literal when addressing the full
+collection. An unquoted path deeper than `collection/id` is refused with a
+parse error rather than being guessed at:
+
+```bash
+hakocli --db ./demo.db hql 'SELECT v FROM "posts/p9/revisions"'
+```
+
+The command surface is SELECT-only. Unsupported plan shapes, expressions
+without `AS`, timestamps without a zone, and invalid paths fail with a named
+parse/plan error instead of returning partial results. For free-form HQL in an
+interactive session, use `hakocli --db ./demo.db shell`.
+
 # grouped aggregation
 hakocli --db ./demo.db aggregate users count --group-by team
 
