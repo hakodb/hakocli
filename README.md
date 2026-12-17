@@ -75,10 +75,11 @@ than an explicit error).
 
 ## User guide
 
-Two modes:
+Three workflows:
 
 1. **Non-serve mode (one-shot commands)** — run a single command against a database and exit. Ideal for scripting, debugging, and shell pipelines.
-2. **Serve mode (interactive REPL + networking)** — starts a server loop with an interactive prompt, optionally enabling **Net Sync** (LAN mesh) and/or **Cloud Sync** (server or client).
+2. **Serve mode (interactive REPL + networking)** — starts a server loop with an interactive prompt and a required node identity, optionally enabling **Net Sync** (LAN mesh) and/or **Cloud Sync** (server or client).
+3. **Shell mode (interactive REPL without sync)** — starts the same command loop with no node identity and no networking.
 
 ### Global options
 
@@ -90,6 +91,7 @@ Two modes:
 | `--encrypted-cols <list>` | Comma-separated collections to encrypt (empty = all) |
 | `--time` | Print execution time for the operation |
 | `--count` | Print the number of results (queries and collections) |
+| `--table` | Render query/HQL/get/aggregate results as a table instead of JSON; global session default, also accepted per command |
 
 ### Non-serve mode: one-shot commands
 
@@ -227,9 +229,9 @@ hakocli --db ./local.db serve \
 The prompt shows the live sync status, e.g.:
 
 ```text
-hako(node-1 | LAN:Online (Peers:2)) > query users --where active:eq:true --limit 10
-hako(node-1 | LAN:Online (Peers:2)) > peers
-hako(node-1 | LAN:Online (Peers:2)) > exit
+hakocli(node-1 | LAN:Online (Peers:2)) > query users --where active:eq:true --limit 10
+hakocli(node-1 | LAN:Online (Peers:2)) > peers
+hakocli(node-1 | LAN:Online (Peers:2)) > exit
 ```
 
 Exiting the REPL (`exit` / `quit` / EOF / Ctrl+C) flushes committed
@@ -247,6 +249,55 @@ so one Ctrl+C is always enough.
 | `--server <url>` | Enable **Cloud Sync client**; connect to this server (`ws://`, `wss://`, or `https://`) |
 | `--room-name <name>` | Room name for Cloud Sync clients (defaults to `default`); the server hosts any room |
 | `--token <token>` | Auth token shared with the cloud server |
+
+### Interactive shell without sync
+
+Use `shell` for an interactive session with no node identity and no mesh:
+
+```bash
+hakocli --db ./demo.db shell
+```
+
+Bare `SELECT` lines run as free-form HQL. End a script with `;`; subsequent
+lines accumulate until that terminator, so multi-line queries work without
+quoting each line:
+
+```text
+SELECT title, n
+FROM media
+WHERE n > 10;
+```
+
+A completed script is stored as one history entry. Press ↑/↓ to recall it and
+Enter to execute it again. Other commands keep their one-shot syntax, and a
+trailing `;` is tolerated on those lines too. `exit`, `quit`, EOF, or Ctrl+C
+flushes committed writes and closes the session.
+
+Nested document paths can be addressed explicitly with `--full-path`: the last
+segment is the document id and everything before it is the collection path.
+
+```bash
+hakocli --db ./demo.db get posts/p9/revisions/r1 --full-path
+hakocli --db ./demo.db set posts/p9/revisions/r2 --full-path --data '{"v":42}'
+```
+
+### Table output
+
+Without `--table`, result output remains JSON. Add it globally for the whole
+session or per command for `query`, `hql`, `get`, and `aggregate`:
+
+```bash
+hakocli --db ./demo.db --table shell
+hakocli --db ./demo.db query users --table
+hakocli --db ./demo.db hql 'SELECT name, age FROM users' --table
+```
+
+Columns are separated with `|`, `id` comes first, and remaining fields follow
+first-seen order. Arrays/objects render as compact JSON. `COLUMNS=<width>`
+limits the table width: the widest columns shrink toward the available space
+and long cells truncate with `…`. Empty query results print `(0 rows)` and a
+missing document prints `(not found)`. With `--output`, the table text is
+written to the file instead of JSON.
 
 ## API guidance: query and write paths
 
