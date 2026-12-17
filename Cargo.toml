@@ -1,6 +1,6 @@
 [package]
 name = "hakocli"
-version = "0.4.19"
+version = "0.4.20"
 edition = "2021"
 description = "Command-line manager for the HakoDB embedded document engine"
 license = "MIT"
@@ -19,7 +19,7 @@ cloud-sync = ["hakodb/cloud-sync"]
 # version — do NOT tag a release until the post-0.25.8 engine release
 # exists, then bump version + drop the git spec together.
 # Sync wires through the net-sync/cloud-sync features below.
-hakodb = { version = "0.26.0" }
+hakodb = { version = "0.26.3" }
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 serde_json = "1.0"
