@@ -155,18 +155,34 @@ hakocli --db ./demo.db hql "SELECT timestamp('2026-01-01T00:00:00Z') AS ts FROM 
 An `id` column is included in result rows. A projected field that is absent
 from a document is omitted from that row rather than being emitted as `null`.
 
-Collection names containing `/` use a quoted literal when addressing the full
-collection. An unquoted path deeper than `collection/id` is refused with a
-parse error rather than being guessed at:
+Paths in `FROM` read by segment count: one segment is a collection, two
+segments (`collection/id`) are a point read, and three or more segments are
+the nested collection path (`collection/doc/subcollection`). The full-path
+nested family (see `--full-path` for document access) is the canonical
+spelling; a legacy derived collection name is addressed with a quoted
+literal instead:
 
 ```bash
-hakocli --db ./demo.db hql 'SELECT v FROM "posts/p9/revisions"'
+hakocli --db ./demo.db hql 'SELECT v FROM posts/p9/revisions'
+hakocli --db ./demo.db hql 'SELECT v FROM "p9/revisions"'
 ```
 
-The command surface is SELECT-only. Unsupported plan shapes, expressions
-without `AS`, timestamps without a zone, and invalid paths fail with a named
-parse/plan error instead of returning partial results. For free-form HQL in an
-interactive session, use `hakocli --db ./demo.db shell`.
+Beyond `SELECT`, the language includes graph and vector commands
+(`TRAVERSE`, `MATCH`, `NEAR`, `HYBRID`), mutations (`INSERT INTO`,
+`UPDATE ... SET`, `DELETE FROM`), and transaction commands
+(`BEGIN`/`COMMIT`/`ROLLBACK`) that run as one session inside a single
+script:
+
+```bash
+hakocli --db ./demo.db hql "BEGIN; INSERT INTO users ID 'u3' VALUES {name: 'Carol'}; COMMIT;"
+hakocli --db ./demo.db hql 'TRAVERSE FROM users/u2'
+```
+
+Unsupported plan shapes, expressions without `AS`, timestamps without a
+zone, and invalid paths fail with a named parse/plan error instead of
+returning partial results. Collection listings report leaf collection
+names, so nested collections appear by their full path. For free-form HQL
+in an interactive session, use `hakocli --db ./demo.db shell`.
 
 # grouped aggregation
 hakocli --db ./demo.db aggregate users count --group-by team
