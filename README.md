@@ -207,8 +207,8 @@ Query filter syntax is `field:op:value` where `op` is one of `eq, ne, gt, gte, l
 `serve` opens the database and drops you into an interactive prompt where every CLI command keeps working (type `collections`, `query users --where ...`, `peers`, `exit`):
 
 ```bash
-# 1) Plain standalone server (interactive shell only)
-hakocli --db ./demo.db serve
+# 1) Interactive shell without sync or node identity
+hakocli --db ./demo.db shell
 
 # 2) LAN Net Sync mesh node (mDNS discovery, room-key isolated)
 hakocli --db ./demo.db serve --port 7070 --node-id node-1 --key my-room-key
