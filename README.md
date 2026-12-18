@@ -34,7 +34,8 @@ cargo build --release
 ```
 
 The binary lands at `target/release/hakocli`. The `hakodb` dependency
-comes from crates.io; sync modes wire through the `net-sync` /
+comes from crates.io — this release is built and tested against the engine
+**0.26.4**; sync modes wire through the `net-sync` /
 `cloud-sync` cargo features (both on by default).
 
 ## Config file
@@ -126,64 +127,6 @@ hakocli --db ./demo.db get bench/b_121
 hakocli --db ./demo.db hql "SELECT name, age FROM users WHERE age >= $min ORDER BY age DESC LIMIT 10" --param min=18
 hakocli --db ./demo.db hql 'SELECT name FROM users WHERE scores ALL WHERE > 30'
 
-#### HQL query language
-
-HQL runs in-process against the database opened by the CLI; it is not an HTTP
-or gateway endpoint. Projection, filtering, ordering, limit/offset and bound
-parameters use the same engine planner as the other commands. Parameters bind
-as values rather than being interpolated into the script:
-
-```bash
-hakocli --db ./demo.db hql 'SELECT name, age FROM users WHERE age >= $min ORDER BY age DESC LIMIT 10' --param min=18
-```
-
-`FROM collection/id` is a point read. It returns at most one row and pushes
-the requested projection down into the document read:
-
-```bash
-hakocli --db ./demo.db hql 'SELECT name FROM users/u1'
-```
-
-Expressions must have an alias with `AS`. `timestamp()` requires an explicit
-timezone and returns epoch microseconds:
-
-```bash
-hakocli --db ./demo.db hql 'SELECT age * 2 AS double FROM users/u1'
-hakocli --db ./demo.db hql "SELECT timestamp('2026-01-01T00:00:00Z') AS ts FROM users/u1"
-```
-
-An `id` column is included in result rows. A projected field that is absent
-from a document is omitted from that row rather than being emitted as `null`.
-
-Paths in `FROM` read by segment count: one segment is a collection, two
-segments (`collection/id`) are a point read, and three or more segments are
-the nested collection path (`collection/doc/subcollection`). The full-path
-nested family (see `--full-path` for document access) is the canonical
-spelling; a legacy derived collection name is addressed with a quoted
-literal instead:
-
-```bash
-hakocli --db ./demo.db hql 'SELECT v FROM posts/p9/revisions'
-hakocli --db ./demo.db hql 'SELECT v FROM "p9/revisions"'
-```
-
-Beyond `SELECT`, the language includes graph and vector commands
-(`TRAVERSE`, `MATCH`, `NEAR`, `HYBRID`), mutations (`INSERT INTO`,
-`UPDATE ... SET`, `DELETE FROM`), and transaction commands
-(`BEGIN`/`COMMIT`/`ROLLBACK`) that run as one session inside a single
-script:
-
-```bash
-hakocli --db ./demo.db hql "BEGIN; INSERT INTO users ID 'u3' VALUES {name: 'Carol'}; COMMIT;"
-hakocli --db ./demo.db hql 'TRAVERSE FROM users/u2'
-```
-
-Unsupported plan shapes, expressions without `AS`, timestamps without a
-zone, and invalid paths fail with a named parse/plan error instead of
-returning partial results. Collection listings report leaf collection
-names, so nested collections appear by their full path. For free-form HQL
-in an interactive session, use `hakocli --db ./demo.db shell`.
-
 # grouped aggregation
 hakocli --db ./demo.db aggregate users count --group-by team
 
@@ -261,6 +204,114 @@ hakocli --db ./demo.db rest PATCH users/alice --data '{"age":32}'
 Query filter syntax is `field:op:value` where `op` is one of `eq, ne, gt, gte, lt, lte, in, notIn, match, matchPrefix, contains, startsWith, endsWith, like, between, exists, isNull, isNotNull, arrayContains, arrayContainsAny, arrayContainsAll, arrayAllEq, arrayAll` (`arrayall:<op>:<value>` carries an element predicate, e.g. `scores:arrayall:gt:5`; presence ops take no value). Array values use JSON, e.g. `tags:in:["a","b"]`. `--and` is an alias for repeated `--where`; `--or` adds disjunctions. Ordering uses `field:asc` / `field:desc`. `match` runs a full-text (inverted-index) word search; `matchPrefix` is autocomplete-style prefix search over the same index. Cursor paging is available through `--start-at`, `--start-after`, `--end-at`, and `--end-before`, and any one-shot command can write results with `--output <file>`.
 
 > **Windows PowerShell note:** when passing inline JSON to `--data`, use `--fromfile payload.json` (or `cmd.exe`) instead of `'{"key":"value"}'` — PowerShell 5.1 strips the inner double quotes when invoking native executables.
+
+#### HQL query language
+
+HQL runs in-process against the database opened by the CLI; it is not an HTTP
+or gateway endpoint. Projection, filtering, ordering, limit/offset and bound
+parameters use the same engine planner as the other commands. Parameters bind
+as values rather than being interpolated into the script:
+
+```bash
+hakocli --db ./demo.db hql 'SELECT name, age FROM users WHERE age >= $min ORDER BY age DESC LIMIT 10' --param min=18
+```
+
+`FROM collection/id` is a point read. It returns at most one row and pushes
+the requested projection down into the document read:
+
+```bash
+hakocli --db ./demo.db hql 'SELECT name FROM users/u1'
+```
+
+Expressions must have an alias with `AS`. `timestamp()` requires an explicit
+timezone and returns epoch microseconds:
+
+```bash
+hakocli --db ./demo.db hql 'SELECT age * 2 AS double FROM users/u1'
+hakocli --db ./demo.db hql "SELECT timestamp('2026-01-01T00:00:00Z') AS ts FROM users/u1"
+```
+
+An `id` column is included in **document** rows. A projected field that is
+absent from a document is omitted from that row rather than being emitted as
+`null`.
+
+The row key rides **only** when the row is a document. An aggregate-only row,
+a grouped row and a mutation-count row carry **no `id` key at all** — the
+engine's row contract, and the same shape the gateway's HQL driver answers:
+
+```bash
+# a document row -> the id is there
+hakocli --db ./demo.db hql 'SELECT name FROM users'
+# [{"id":"u1","name":"Alice"}, ...]
+
+# an aggregate row -> NO `id` key
+hakocli --db ./demo.db hql 'SELECT COUNT(*) FROM users'
+# [{"count":2.0}]
+```
+
+A document that carries its **own** `id` field still shadows the row key —
+the field is written after the key, exactly as the server does it.
+
+Paths in `FROM` read by segment count: one segment is a collection, two
+segments (`collection/id`) are a point read, and three or more segments are
+the nested collection path (`collection/doc/subcollection`). The full-path
+nested family (see `--full-path` for document access) is the canonical
+spelling; a legacy derived collection name is addressed with a quoted
+literal instead:
+
+```bash
+hakocli --db ./demo.db hql 'SELECT v FROM posts/p9/revisions'
+hakocli --db ./demo.db hql 'SELECT v FROM "p9/revisions"'
+```
+
+Beyond `SELECT`, the language includes graph and vector commands
+(`TRAVERSE`, `MATCH`, `NEAR`, `HYBRID`), mutations (`INSERT INTO`,
+`UPDATE ... SET`, `DELETE FROM`), and transaction commands
+(`BEGIN`/`COMMIT`/`ROLLBACK`) that run as one session inside a single
+script:
+
+```bash
+hakocli --db ./demo.db hql "BEGIN; INSERT INTO users ID 'u3' VALUES {name: 'Carol'}; COMMIT;"
+hakocli --db ./demo.db hql 'TRAVERSE FROM users/u2'
+```
+
+##### The SQL surface (engine 0.26.4)
+
+The engine 0.26.4 release adds the SQL-shaped commands to HQL. The CLI
+forwards the script as it is, so they work in the one-shot mode and in the
+interactive shell alike:
+
+```bash
+# DISTINCT
+hakocli --db ./demo.db hql 'SELECT DISTINCT dept FROM users'
+
+# the aggregates: COUNT, SUM, AVG, MIN, MAX (the set is closed)
+hakocli --db ./demo.db hql 'SELECT COUNT(*), SUM(age), AVG(age), MIN(age), MAX(age) FROM users'
+
+# the groups + the filter over the groups
+hakocli --db ./demo.db hql 'SELECT dept, COUNT(*) FROM users GROUP BY dept HAVING count > 1'
+
+# the join: the outer id + the inner fields under the reserved _inner_ namespace
+# (the inner field must be indexed — the engine refuses a cross product)
+hakocli --db ./demo.db index create orders user_id
+hakocli --db ./demo.db hql 'JOIN users orders ON user_id = user_id'
+
+# the upsert: the affected id + the written fields + `upserted`
+hakocli --db ./demo.db hql "UPSERT INTO users ID 'u3' CONFLICT email VALUES {name: 'Carol', age: 41}"
+```
+
+The aggregate columns are the engine's `f64`s, so a count reads `2.0`, not
+`2`, and they carry the engine's names: `COUNT(*)` → `count`, `SUM(age)` →
+`sum_age`, `AVG(age)` → `avg_age`, `MIN(age)` → `min_age`, `MAX(age)` →
+`max_age`. `AS` renames a column (`SELECT COUNT(*) AS n`). An aggregate-only
+command answers **one** row and a grouped command answers one row per group
+— neither carries an `id` key (see the row contract above).
+
+Unsupported plan shapes, expressions without `AS`, timestamps without a
+zone, and invalid paths fail with a named parse/plan error instead of
+returning partial results. Collection listings report leaf collection
+names, so nested collections appear by their full path. For free-form HQL
+in an interactive session, use `hakocli --db ./demo.db shell`.
 
 ### Serve mode: interactive REPL + networking
 

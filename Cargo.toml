@@ -1,6 +1,6 @@
 [package]
 name = "hakocli"
-version = "0.4.20"
+version = "0.4.21"
 edition = "2021"
 description = "Command-line manager for the HakoDB embedded document engine"
 license = "MIT"
@@ -12,14 +12,10 @@ net-sync = ["hakodb/net-sync"]
 cloud-sync = ["hakodb/cloud-sync"]
 
 [dependencies]
-# TEMPORARY (HQL testing, #47): version+git pin — local builds track
-# engine main (3550d4a) for the unreleased HQL surface (the git spec
-# wins locally; version matches the git package's current 0.25.8 so
-# resolution succeeds). At publish Cargo strips git and would use the
-# version — do NOT tag a release until the post-0.25.8 engine release
-# exists, then bump version + drop the git spec together.
-# Sync wires through the net-sync/cloud-sync features below.
-hakodb = { version = "0.26.3" }
+# The engine release the CLI is built and tested against. The C ABI is
+# append-only across compatible engine updates; sync modes wire through
+# the net-sync/cloud-sync features below.
+hakodb = { version = "0.26.4" }
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 serde_json = "1.0"
