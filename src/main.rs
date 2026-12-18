@@ -1540,6 +1540,29 @@ fn is_hql_start(line: &str) -> bool {
     first.eq_ignore_ascii_case("select")
 }
 
+/// Map one engine HQL row to the CLI's JSON row.
+///
+/// The row key rides only when the row IS a document — the engine's
+/// contract (hakodb 0.26.4 `docs/hql-reference.md` § "The rows"): an
+/// aggregate-only, a grouped and a mutation-count row carry no id.
+/// The gateway's HQL driver maps the rows the same way
+/// (`hakobackend-db-hako`: `if !r.id.is_empty()`), so the CLI and the
+/// server answer one shape.
+///
+/// A document that carries its OWN `id` field still shadows the row
+/// key: the field is written after the key, exactly as the server
+/// does.
+fn hql_row_to_json(id: &str, fields: &[(String, Value)]) -> JsonValue {
+    let mut m = Map::new();
+    if !id.is_empty() {
+        m.insert("id".to_string(), json!(id));
+    }
+    for (k, v) in fields {
+        m.insert(k.clone(), v.to_json());
+    }
+    JsonValue::Object(m)
+}
+
 fn run_hql(
     db: &Hako,
     script: &str,
@@ -1554,14 +1577,7 @@ fn run_hql(
     let rows = db.hql(script, &p).map_err(|e| anyhow!("{e}"))?;
     let arr: Vec<JsonValue> = rows
         .iter()
-        .map(|r| {
-            let mut m = Map::new();
-            m.insert("id".to_string(), json!(r.id));
-            for (k, v) in &r.fields {
-                m.insert(k.clone(), v.to_json());
-            }
-            JsonValue::Object(m)
-        })
+        .map(|r| hql_row_to_json(&r.id, &r.fields))
         .collect();
     let cnt = arr.len();
     emit_rows(arr, output, show_table)?;
@@ -3039,6 +3055,62 @@ mod op_parse_tests {
         assert_eq!(aggregate_result_key(&AggregateOp::Max("age".into())), "max_age");
     }
 
+    /// The HQL row contract (parity with the gateway's HQL driver):
+    /// the row key rides ONLY when the row is a document. An
+    /// aggregate-only, a grouped and a mutation-count row carry no
+    /// `id` key at all — the CLI used to emit `"id": ""` there, which
+    /// the server never sends.
+    #[test]
+    fn hql_row_carries_the_id_only_for_a_document_row() {
+        // A document row: the id + the projected fields.
+        let doc = hql_row_to_json(
+            "u1",
+            &[
+                ("name".to_string(), Value::String("Alice".into())),
+                ("age".to_string(), Value::Int(30)),
+            ],
+        );
+        assert_eq!(
+            doc,
+            json!({ "id": "u1", "name": "Alice", "age": 30 }),
+            "a document row carries the id"
+        );
+
+        // An aggregate-only row: the id is empty -> NO `id` key.
+        let agg = hql_row_to_json("", &[("count".to_string(), Value::Float(2.0))]);
+        assert_eq!(agg, json!({ "count": 2.0 }));
+        assert!(
+            agg.as_object().expect("object").get("id").is_none(),
+            "an aggregate row must not carry an `id` key (the server sends none)"
+        );
+
+        // A grouped row: the id is empty -> NO `id` key.
+        let grouped = hql_row_to_json(
+            "",
+            &[
+                ("dept".to_string(), Value::String("eng".into())),
+                ("count".to_string(), Value::Float(1.0)),
+            ],
+        );
+        assert_eq!(grouped, json!({ "dept": "eng", "count": 1.0 }));
+        assert!(grouped.as_object().expect("object").get("id").is_none());
+
+        // A mutation-count row (UPDATE / DELETE): the id is empty -> NO
+        // `id` key.
+        let updated = hql_row_to_json("", &[("updated".to_string(), Value::Int(1))]);
+        assert_eq!(updated, json!({ "updated": 1 }));
+        assert!(updated.as_object().expect("object").get("id").is_none());
+
+        // A document that carries its OWN `id` field still shadows the
+        // row key: the field is written after the key, exactly as the
+        // server does.
+        let shadow = hql_row_to_json(
+            "d1",
+            &[("id".to_string(), Value::String("my-own-id".into()))],
+        );
+        assert_eq!(shadow, json!({ "id": "my-own-id" }));
+    }
+
     #[test]
     fn streamed_query_rows_match_value_array() {
         let mut doc = HakoDoc::default();
@@ -3088,7 +3160,6 @@ mod op_parse_tests {
         let _ = std::fs::remove_file(path2);
     }
 
-    #[test]
     #[test]
     fn parse_filter_new_ops() {
         // Presence ops need no value (trailing colon optional).
@@ -3186,6 +3257,7 @@ mod op_parse_tests {
         assert!(parse_hql_params(&["=x".into()]).is_err());
     }
 
+    #[test]
     fn emit_json_file_bytes_are_unchanged() {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
