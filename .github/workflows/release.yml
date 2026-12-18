@@ -3,13 +3,18 @@ name: release
 # crates.io publishing for the CLI. Tag v* to release: the version bump is
 # landed on main via PR before the tag, and Cargo.lock travels with it.
 # No binaries are built here; consumers install this crate with cargo.
+#
+# The tag also makes the GitHub release page (the same pattern as
+# hakocluster's release.yml): crates.io is the artifact, the release
+# object is the page. Without it this repository's Releases page stayed
+# empty while crates.io served 0.4.21.
 
 on:
   push:
     tags: ["v*"]
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   publish-crate:
@@ -21,3 +26,9 @@ jobs:
         run: cargo publish --locked
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_TOKEN }}
+
+      - name: Create the GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          name: "hakocli ${{ github.ref_name }}"
