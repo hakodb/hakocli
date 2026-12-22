@@ -35,7 +35,7 @@ cargo build --release
 
 The binary lands at `target/release/hakocli`. The `hakodb` dependency
 comes from crates.io — this release is built and tested against the engine
-**0.26.4**; sync modes wire through the `net-sync` /
+**0.26.8**; sync modes wire through the `net-sync` /
 `cloud-sync` cargo features (both on by default).
 
 ## Config file
@@ -275,9 +275,10 @@ hakocli --db ./demo.db hql "BEGIN; INSERT INTO users ID 'u3' VALUES {name: 'Caro
 hakocli --db ./demo.db hql 'TRAVERSE FROM users/u2'
 ```
 
-##### The SQL surface (engine 0.26.4)
+##### The SQL surface (since engine 0.26.4)
 
-The engine 0.26.4 release adds the SQL-shaped commands to HQL. The CLI
+Engine 0.26.4 added the SQL-shaped commands to HQL (0.26.5+ adds the
+multi-row write forms and the `BATCH; …; END;` block). The CLI
 forwards the script as it is, so they work in the one-shot mode and in the
 interactive shell alike:
 
