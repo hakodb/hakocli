@@ -3047,6 +3047,32 @@ mod op_parse_tests {
         assert!(split_doc_path("notes/n1/a", false).is_err());
     }
 
+    /// 0.26.11 smoke: the CLI's HQL pass-through reaches the new grammar —
+    /// DDL/SHOW, EXPLAIN, COUNT(DISTINCT), hints and projection expressions
+    /// must all run against the pinned engine (no CLI-side parser of our own).
+    #[test]
+    fn hql_02611_grammar_smoke() {
+        let dir = std::env::temp_dir().join(format!("hakocli_hql2611_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Hako::open(dir.to_string_lossy().as_ref(), HakoConfig::default()).unwrap();
+        let p = HqlParams::new();
+        for script in [
+            "INSERT INTO users ID 'u1' VALUES {name: 'Alice', nick: 'Al', age: 30}",
+            "SET SCHEMA users FIELDS {name: string REQUIRED, age: int}",
+            "SHOW SCHEMA users",
+            "CREATE INDEX users.name",
+            "SHOW INDEXES users",
+            "SELECT COUNT(DISTINCT name) AS n FROM users",
+            "SELECT name FROM users USE INDEX name",
+            "SELECT COALESCE(nick, 'anon') AS label FROM users",
+            "SELECT CASE WHEN age > 18 THEN 'adult' ELSE 'minor' END AS bucket FROM users",
+            "EXPLAIN SELECT name FROM users WHERE age > 18",
+        ] {
+            db.hql(script, &p).unwrap_or_else(|e| panic!("{script}: {e}"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn aggregate_result_keys_match_engine_map() {
         assert_eq!(aggregate_result_key(&AggregateOp::Count), "count");

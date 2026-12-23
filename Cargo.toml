@@ -1,6 +1,6 @@
 [package]
 name = "hakocli"
-version = "0.4.23"
+version = "0.4.24"
 edition = "2021"
 description = "Command-line manager for the HakoDB embedded document engine"
 license = "MIT"
@@ -15,7 +15,7 @@ cloud-sync = ["hakodb/cloud-sync"]
 # The engine release the CLI is built and tested against. The C ABI is
 # append-only across compatible engine updates; sync modes wire through
 # the net-sync/cloud-sync features below.
-hakodb = { version = "0.26.10" }
+hakodb = { version = "0.26.11" }
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 serde_json = "1.0"
