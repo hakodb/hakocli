@@ -35,7 +35,7 @@ cargo build --release
 
 The binary lands at `target/release/hakocli`. The `hakodb` dependency
 comes from crates.io — this release is built and tested against the engine
-**0.26.8**; sync modes wire through the `net-sync` /
+**0.26.10**; sync modes wire through the `net-sync` /
 `cloud-sync` cargo features (both on by default).
 
 ## Config file

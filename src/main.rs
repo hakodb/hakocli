@@ -1347,6 +1347,7 @@ fn aggregate_result_key(op: &AggregateOp) -> String {
         AggregateOp::Avg(field) => format!("avg_{field}"),
         AggregateOp::Min(field) => format!("min_{field}"),
         AggregateOp::Max(field) => format!("max_{field}"),
+        AggregateOp::CountDistinct(field) => format!("count_distinct_{field}"),
     }
 }
 
