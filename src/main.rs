@@ -243,9 +243,15 @@ enum Commands {
         /// resolve later with `get`. List views over image docs stay tiny.
         #[arg(long)]
         defer_blobs: bool,
-        /// Repeated aggregate: count | sum:`<field>` | avg:`<field>` | min:`<field>` | max:`<field>`
+        /// Repeated aggregate: count | countdistinct:`<field>` | sum:`<field>` | avg:`<field>` | min:`<field>` | max:`<field>`
         #[arg(long = "aggregate")]
         aggregates: Vec<String>,
+        /// Prefer an index for the scan (field name, or composite fields joined with `,`)
+        #[arg(long = "use-index", conflicts_with = "require_index")]
+        use_index: Option<String>,
+        /// Require an index to serve the query (fail closed if none can)
+        #[arg(long = "require-index")]
+        require_index: Option<String>,
         /// Write JSON output to file path
         #[arg(long)]
         output: Option<String>,
@@ -268,7 +274,7 @@ enum Commands {
         #[arg(long)]
         table: bool,
     },
-    /// Aggregations: count | sum | avg | min | max
+    /// Aggregations: count | count-distinct | sum | avg | min | max
     Aggregate {
         collection: String,
         #[arg(value_enum)]
@@ -280,6 +286,12 @@ enum Commands {
         /// Group rows by this field (grouped aggregation)
         #[arg(long = "group-by")]
         group_by: Option<String>,
+        /// Prefer an index for the scan (field name, or composite fields joined with `,`)
+        #[arg(long = "use-index", conflicts_with = "require_index")]
+        use_index: Option<String>,
+        /// Require an index to serve the query (fail closed if none can)
+        #[arg(long = "require-index")]
+        require_index: Option<String>,
         /// Render results as a table instead of JSON
         #[arg(long)]
         table: bool,
@@ -296,6 +308,19 @@ enum Commands {
         /// Render results as a table instead of JSON
         #[arg(long)]
         table: bool,
+    },
+    /// Explain a query plan without executing it (engine explain_report)
+    Explain {
+        collection: String,
+        /// Repeated filter: field:op:value
+        #[arg(long = "where")]
+        filters: Vec<String>,
+        /// Prefer an index for the scan (field name, or composite fields joined with `,`)
+        #[arg(long = "use-index", conflicts_with = "require_index")]
+        use_index: Option<String>,
+        /// Require an index to serve the query (fail closed if none can)
+        #[arg(long = "require-index")]
+        require_index: Option<String>,
     },
     /// Per-collection schema management (engine gate: defaults + validation)
     Schema {
@@ -400,10 +425,32 @@ enum IndexCommands {
         /// Comma separated list: field[:asc|desc],field[:asc|desc]
         #[arg(long)]
         fields: String,
+        /// Unique composite definition (engine-enforced)
+        #[arg(long)]
+        unique: bool,
+        /// Sparse composite definition (only meaningful with --unique; the engine rejects sparse-without-unique)
+        #[arg(long)]
+        sparse: bool,
     },
     CreateFts {
         collection: String,
         field: String,
+    },
+    /// Drop a secondary index
+    Drop {
+        collection: String,
+        field: String,
+    },
+    /// Drop an FTS index
+    DropFts {
+        collection: String,
+        field: String,
+    },
+    /// Drop a composite index by engine id (see `index list` for ids)
+    DropComposite {
+        collection: String,
+        #[arg(long)]
+        id: u32,
     },
     List {
         /// Optional collection filter
@@ -428,6 +475,18 @@ enum VectorCommands {
         /// Distance metric (default: cosine)
         #[arg(long, value_enum, default_value_t = VectorMetricArg::Cosine)]
         metric: VectorMetricArg,
+        /// HNSW m (max connections per layer); engine-validated
+        #[arg(long)]
+        m: Option<usize>,
+        /// HNSW ef_construction; engine-validated
+        #[arg(long = "ef-construction")]
+        ef_construction: Option<usize>,
+        /// HNSW ef_search; engine-validated
+        #[arg(long = "ef-search")]
+        ef_search: Option<usize>,
+        /// Binary stage-1 quantization toggle
+        #[arg(long = "binary-stage1")]
+        binary_stage1: bool,
     },
     /// KNN search: prints nearest-first [{id, score, doc}] as JSON
     Search {
@@ -471,6 +530,7 @@ enum SchemaCommands {
 enum VectorMetricArg {
     Cosine,
     L2,
+    InnerProduct,
 }
 
 impl VectorMetricArg {
@@ -478,6 +538,7 @@ impl VectorMetricArg {
         match self {
             VectorMetricArg::Cosine => Metric::Cosine,
             VectorMetricArg::L2 => Metric::L2,
+            VectorMetricArg::InnerProduct => Metric::InnerProduct,
         }
     }
 }
@@ -642,6 +703,8 @@ enum DiscoveryModeArg {
 #[derive(Copy, Clone, Debug, ValueEnum)]
 enum AggregateKindArg {
     Count,
+    /// COUNT(DISTINCT field) (#720, engine 0.26.10+)
+    CountDistinct,
     Sum,
     Avg,
     Min,
@@ -1369,6 +1432,8 @@ fn run_query(
     select: Option<&str>,
     defer_blobs: bool,
     aggregates: &[String],
+    use_index: Option<&str>,
+    require_index: Option<&str>,
     output: Option<&str>,
     delete_action: bool,
     local_only: bool,
@@ -1402,6 +1467,8 @@ fn run_query(
     }
     if let Some(limit) = limit { q = q.limit(limit); }
     if let Some(offset) = offset { q = q.offset(offset); }
+    if let Some(idx) = use_index { q = q.use_index(idx); }
+    if let Some(idx) = require_index { q = q.require_index(idx); }
     
     // Cursor handling
     if let Some(v) = start_at { q.start_at = Some(parse_cursor_values(v)?); }
@@ -1629,6 +1696,8 @@ fn run_aggregate(
     field: Option<&str>,
     filters: &[String],
     group_by: Option<&str>,
+    use_index: Option<&str>,
+    require_index: Option<&str>,
     show_time: bool,
     show_table: bool
 ) -> Result<()> {
@@ -1638,10 +1707,16 @@ fn run_aggregate(
         let parsed = parse_filter(f)?;
         q = q.where_filter(&parsed.field, parsed.op, parsed.value);
     }
-    
+    if let Some(idx) = use_index { q = q.use_index(idx); }
+    if let Some(idx) = require_index { q = q.require_index(idx); }
+
     // Use core AggregateOp definitions
     q = match kind {
         AggregateKindArg::Count => q.aggregate(AggregateOp::Count),
+        AggregateKindArg::CountDistinct => {
+            let f = field.ok_or_else(|| anyhow!("--field required for count-distinct"))?;
+            q.aggregate(AggregateOp::CountDistinct(f.to_string()))
+        },
         AggregateKindArg::Sum => {
             let f = field.ok_or_else(|| anyhow!("--field required for sum"))?;
             q.aggregate(AggregateOp::Sum(f.to_string()))
@@ -1663,6 +1738,7 @@ fn run_aggregate(
     if let Some(group_field) = group_by {
         let op = match kind {
             AggregateKindArg::Count => AggregateOp::Count,
+            AggregateKindArg::CountDistinct => AggregateOp::CountDistinct(field.ok_or_else(|| anyhow!("--field required for count-distinct"))?.to_string()),
             AggregateKindArg::Sum => AggregateOp::Sum(field.ok_or_else(|| anyhow!("--field required for sum"))?.to_string()),
             AggregateKindArg::Avg => AggregateOp::Avg(field.ok_or_else(|| anyhow!("--field required for avg"))?.to_string()),
             AggregateKindArg::Min => AggregateOp::Min(field.ok_or_else(|| anyhow!("--field required for min"))?.to_string()),
@@ -1720,7 +1796,7 @@ fn parse_aggregate_spec(input: &str) -> Result<AggregateOp> {
     }
 
     let (kind, field) = raw.split_once(':').ok_or_else(|| {
-        anyhow!("invalid aggregate '{input}', expected count or sum/avg/min/max:<field>")
+        anyhow!("invalid aggregate '{input}', expected count, countdistinct:<field>, or sum/avg/min/max:<field>")
     })?;
     let field = field.trim();
     if field.is_empty() {
@@ -1731,6 +1807,7 @@ fn parse_aggregate_spec(input: &str) -> Result<AggregateOp> {
         "avg" => Ok(AggregateOp::Avg(field.to_string())),
         "min" => Ok(AggregateOp::Min(field.to_string())),
         "max" => Ok(AggregateOp::Max(field.to_string())),
+        "countdistinct" | "count-distinct" => Ok(AggregateOp::CountDistinct(field.to_string())),
         _ => bail!("unsupported aggregate kind in '{input}'"),
     }
 }
@@ -1861,6 +1938,8 @@ fn run_rest(
                     None,
                     false,
                     &[],
+                    None,
+                    None,
                     None,
                     false,
                     false,
@@ -2473,6 +2552,8 @@ fn execute_command(
             end_before,
             select,
             aggregates,
+            use_index,
+            require_index,
             output,
             delete,
             local,
@@ -2504,6 +2585,8 @@ fn execute_command(
                 select.as_deref(),
                 defer_blobs,
                 &aggregates,
+                use_index.as_deref(),
+                require_index.as_deref(),
                 output.as_deref(),
                 delete,
                 local,
@@ -2520,14 +2603,31 @@ fn execute_command(
             field,
             filters,
             group_by,
+            use_index,
+            require_index,
             table,
-        } => run_aggregate(db, &collection, kind, field.as_deref(), &filters, group_by.as_deref(), show_time, table || show_table)?,
+        } => run_aggregate(db, &collection, kind, field.as_deref(), &filters, group_by.as_deref(), use_index.as_deref(), require_index.as_deref(), show_time, table || show_table)?,
         Commands::Hql {
             script,
             params,
             output,
             table,
         } => run_hql(db, &script, &params, output.as_deref(), show_count, show_time, table || show_table)?,
+        Commands::Explain {
+            collection,
+            filters,
+            use_index,
+            require_index,
+        } => {
+            let mut q = Query::new(&collection);
+            for f in &filters {
+                let parsed = parse_filter(f)?;
+                q = q.where_filter(&parsed.field, parsed.op, parsed.value);
+            }
+            if let Some(idx) = use_index.as_deref() { q = q.use_index(idx); }
+            if let Some(idx) = require_index.as_deref() { q = q.require_index(idx); }
+            println!("{}", db.explain_report(q)?);
+        }
         Commands::Schema { command } => run_schema(db, command)?,
         Commands::Watch { collection } => watch_collection(db, &collection)?,
         Commands::Seed {
@@ -2539,12 +2639,28 @@ fn execute_command(
                 db.create_index(&collection, &field)?;
                 println!("OK: created index");
             }
-            IndexCommands::CreateComposite { collection, fields } => {
+            IndexCommands::CreateComposite { collection, fields, unique, sparse } => {
                 let parts = parse_composite_fields(&fields)?;
-                db.create_composite_index(&collection, parts)?;
+                if unique || sparse {
+                    db.create_composite_index_ex(&collection, parts, unique, sparse, None)?;
+                } else {
+                    db.create_composite_index(&collection, parts)?;
+                }
             }
             IndexCommands::CreateFts { collection, field } => {
                 db.create_fts_index(&collection, &field)?
+            }
+            IndexCommands::Drop { collection, field } => {
+                db.drop_index(&collection, &field)?;
+                println!("OK: dropped index");
+            }
+            IndexCommands::DropFts { collection, field } => {
+                db.drop_fts_index(&collection, &field)?;
+                println!("OK: dropped fts index");
+            }
+            IndexCommands::DropComposite { collection, id } => {
+                db.drop_composite_index(&collection, id)?;
+                println!("OK: dropped composite index {id}");
             }
             IndexCommands::List { collection } => {
                 let out = db.list_indexes(collection.as_deref());
@@ -2562,8 +2678,19 @@ fn execute_command(
             }
         },
         Commands::Vector { command } => match command {
-            VectorCommands::Create { collection, field, dim, metric } => {
-                db.create_vector_index(&collection, &field, dim, metric.metric())?;                println!("OK: created vector index");
+            VectorCommands::Create { collection, field, dim, metric, m, ef_construction, ef_search, binary_stage1 } => {
+                if m.is_some() || ef_construction.is_some() || ef_search.is_some() || binary_stage1 {
+                    let params = hakodb::index::vector::HnswParams {
+                        m,
+                        ef_construction,
+                        ef_search,
+                        binary_stage1,
+                    };
+                    db.create_vector_index_with_params(&collection, &field, dim, metric.metric(), params)?;
+                } else {
+                    db.create_vector_index(&collection, &field, dim, metric.metric())?;
+                }
+                println!("OK: created vector index");
             }
             VectorCommands::Search { collection, field, query, k } => {
                 let q: Vec<f32> = query
@@ -3080,6 +3207,10 @@ mod op_parse_tests {
         assert_eq!(aggregate_result_key(&AggregateOp::Avg("age".into())), "avg_age");
         assert_eq!(aggregate_result_key(&AggregateOp::Min("age".into())), "min_age");
         assert_eq!(aggregate_result_key(&AggregateOp::Max("age".into())), "max_age");
+        assert_eq!(aggregate_result_key(&AggregateOp::CountDistinct("email".into())), "count_distinct_email");
+        // Spec parser (#76): both spellings of the distinct count.
+        assert_eq!(parse_aggregate_spec("countdistinct:email").unwrap(), AggregateOp::CountDistinct("email".into()));
+        assert_eq!(parse_aggregate_spec("count-distinct:email").unwrap(), AggregateOp::CountDistinct("email".into()));
     }
 
     /// The HQL row contract (parity with the gateway's HQL driver):
